@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>KitBW Mark — Exploration A (Solid Tab Cutout)</title>
+  <!-- Rounded browser-tab silhouette (softer bottom corners, raised rounded top) -->
+  <path d="M14 10 H50 A8 8 0 0 1 58 18 V48 A6 6 0 0 1 52 54 H12 A6 6 0 0 1 6 48 V18 A8 8 0 0 1 14 10 Z" fill="#B6A9F5"/>
+  <!-- Bold geometric negative-space K -->
+  <path d="M21 18 H29 V30 L40 18 H49 L35 32 L50 46 H40 L29 35 V46 H21 Z" fill="#121318"/>
+</svg>

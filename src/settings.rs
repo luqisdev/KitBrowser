@@ -1,0 +1,777 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows_core::PCWSTR;
+
+/// Magic header and schema version for the profile-scoped settings file.
+pub const SETTINGS_MAGIC: &str = "KITBW_SETTINGS";
+pub const SETTINGS_FORMAT_VERSION: u32 = 1;
+/// Maximum accepted settings file size on disk (`16 KiB`) to reject oversized/malformed files cleanly.
+pub const MAX_SETTINGS_FILE_BYTES: u64 = 16 * 1024;
+pub const SETTINGS_FILE_NAME: &str = "kitbw_settings_v1.dat";
+pub const SETTINGS_TMP_FILE_NAME: &str = "kitbw_settings_v1.dat.tmp";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchEngine {
+    DuckDuckGo,
+    Google,
+    #[default]
+    Bing,
+}
+
+impl SearchEngine {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Google => "google",
+            Self::Bing => "bing",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim() {
+            "duckduckgo" => Some(Self::DuckDuckGo),
+            "google" => Some(Self::Google),
+            "bing" => Some(Self::Bing),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Google => "Google",
+            Self::Bing => "Bing",
+        }
+    }
+
+    pub fn query_url_template(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Google => "https://www.google.com/search?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::DuckDuckGo => Self::Google,
+            Self::Google => Self::Bing,
+            Self::Bing => Self::DuckDuckGo,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::DuckDuckGo => Self::Bing,
+            Self::Google => Self::DuckDuckGo,
+            Self::Bing => Self::Google,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BrowserTheme {
+    #[default]
+    Graphite,
+    Midnight,
+}
+
+impl BrowserTheme {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::Graphite => "graphite",
+            Self::Midnight => "midnight",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim() {
+            "graphite" => Some(Self::Graphite),
+            "midnight" => Some(Self::Midnight),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Graphite => "Graphite",
+            Self::Midnight => "Midnight",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Graphite => Self::Midnight,
+            Self::Midnight => Self::Graphite,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimationMode {
+    #[default]
+    System,
+    On,
+    Off,
+}
+
+impl AnimationMode {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim() {
+            "system" => Some(Self::System),
+            "on" => Some(Self::On),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::On => "On",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::System => Self::On,
+            Self::On => Self::Off,
+            Self::Off => Self::System,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::System => Self::Off,
+            Self::On => Self::System,
+            Self::Off => Self::On,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserSettings {
+    /// Built-in search engine for both address bar and new-tab search box (Default: `Bing`).
+    pub search_engine: SearchEngine,
+    /// Whether to offer to restore a saved session at startup (Default: `true`).
+    /// When `false`, KitBW starts with a blank tab and hides the startup restore banner without deleting `kitbw_session_v1.dat`.
+    pub offer_restore_tabs_at_startup: bool,
+    /// Whether to prompt with the native Save As bar when a download starts (Default: `false`, matching Phase 11 auto-save to Windows Downloads).
+    pub ask_where_to_save_each_download: bool,
+    /// Active browser UI theme (Default: `Graphite`).
+    pub theme: BrowserTheme,
+    /// Interface animation preference (Default: `System`).
+    pub animations: AnimationMode,
+    /// Whether the persistent bookmarks bar is visible below the navigation toolbar (Default: `false`).
+    pub show_bookmarks_bar: bool,
+}
+
+impl Default for BrowserSettings {
+    fn default() -> Self {
+        Self {
+            search_engine: SearchEngine::Bing,
+            offer_restore_tabs_at_startup: true,
+            ask_where_to_save_each_download: false,
+            theme: BrowserTheme::Graphite,
+            animations: AnimationMode::System,
+            show_bookmarks_bar: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsLoadOutcome {
+    /// No settings file exists in the profile yet; defaults are active.
+    NoSettingsFile,
+    /// Loaded valid persisted settings from `<profile_dir>\kitbw_settings_v1.dat`.
+    Loaded(BrowserSettings),
+    /// File was malformed, oversized, corrupted, or had an unsupported version/value; defaults are used cleanly.
+    InvalidOrIncompatible { reason: String },
+}
+
+pub fn settings_file_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join(SETTINGS_FILE_NAME)
+}
+
+pub fn settings_tmp_file_path(profile_dir: &Path) -> PathBuf {
+    profile_dir.join(SETTINGS_TMP_FILE_NAME)
+}
+
+/// Serializes `BrowserSettings` into the versioned line-based UTF-8 format with an FNV-1a 64-bit integrity footer.
+pub fn serialize_settings(settings: &BrowserSettings) -> String {
+    let mut body = String::with_capacity(192);
+    body.push_str(&format!("{SETTINGS_MAGIC}\t{SETTINGS_FORMAT_VERSION}\n"));
+    body.push_str(&format!(
+        "PREF\tsearch_engine\t{}\n",
+        settings.search_engine.as_tag()
+    ));
+    body.push_str(&format!(
+        "PREF\toffer_restore_tabs_at_startup\t{}\n",
+        if settings.offer_restore_tabs_at_startup {
+            1
+        } else {
+            0
+        }
+    ));
+    body.push_str(&format!(
+        "PREF\task_where_to_save_each_download\t{}\n",
+        if settings.ask_where_to_save_each_download {
+            1
+        } else {
+            0
+        }
+    ));
+    body.push_str(&format!("PREF\ttheme\t{}\n", settings.theme.as_tag()));
+    body.push_str(&format!(
+        "PREF\tanimations\t{}\n",
+        settings.animations.as_tag()
+    ));
+    body.push_str(&format!(
+        "PREF\tshow_bookmarks_bar\t{}\n",
+        if settings.show_bookmarks_bar { 1 } else { 0 }
+    ));
+    let checksum = fnv1a_64(body.as_bytes());
+    body.push_str(&format!("END\t{checksum:016X}\n"));
+    body
+}
+
+/// Atomically writes `settings` to `<profile_dir>\kitbw_settings_v1.dat` via `kitbw_settings_v1.dat.tmp`,
+/// flushing to disk before calling `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+pub fn save_settings_atomic(profile_dir: &Path, settings: &BrowserSettings) -> Result<(), String> {
+    let final_path = settings_file_path(profile_dir);
+    let tmp_path = settings_tmp_file_path(profile_dir);
+
+    let serialized = serialize_settings(settings);
+    if serialized.len() as u64 > MAX_SETTINGS_FILE_BYTES {
+        return Err(format!(
+            "Serialized settings size ({} bytes) exceeds maximum allowed ({MAX_SETTINGS_FILE_BYTES} bytes)",
+            serialized.len()
+        ));
+    }
+
+    {
+        let mut tmp_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                format!(
+                    "Failed to open temporary settings file '{}': {e}",
+                    tmp_path.display()
+                )
+            })?;
+        tmp_file
+            .write_all(serialized.as_bytes())
+            .map_err(|e| format!("Failed to write temporary settings file: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("Failed to flush temporary settings file: {e}"))?;
+    }
+
+    atomic_replace_file(&tmp_path, &final_path)
+}
+
+fn atomic_replace_file(src_tmp: &Path, dst_final: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut src_wide: Vec<u16> = src_tmp.as_os_str().encode_wide().collect();
+    src_wide.push(0);
+    let mut dst_wide: Vec<u16> = dst_final.as_os_str().encode_wide().collect();
+    dst_wide.push(0);
+
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_wide.as_ptr()),
+            PCWSTR(dst_wide.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+        .map_err(|e| {
+            format!(
+                "MoveFileExW atomic replacement failed ('{}' -> '{}'): {e}",
+                src_tmp.display(),
+                dst_final.display()
+            )
+        })
+    }
+}
+
+/// Loads and validates `<profile_dir>\kitbw_settings_v1.dat`.
+/// - Cleans up any leftover `.tmp` file from an interrupted update while keeping the last committed file intact.
+/// - Rejects oversized (`> 16 KiB`), corrupted, or incompatible files cleanly without preventing the browser from opening.
+pub fn load_settings_from_disk(profile_dir: &Path) -> SettingsLoadOutcome {
+    let tmp_path = settings_tmp_file_path(profile_dir);
+    if tmp_path.exists()
+        && let Ok(meta) = fs::metadata(&tmp_path)
+        && meta.is_file()
+    {
+        let _ = fs::remove_file(&tmp_path);
+    }
+
+    let final_path = settings_file_path(profile_dir);
+    let meta = match fs::metadata(&final_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return SettingsLoadOutcome::NoSettingsFile;
+        }
+        Err(err) => {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: format!("metadata_error: {err}"),
+            };
+        }
+    };
+
+    if !meta.is_file() {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: "settings_path_not_a_regular_file".to_string(),
+        };
+    }
+
+    if meta.len() > MAX_SETTINGS_FILE_BYTES {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: format!(
+                "oversized_settings_file ({} bytes > {MAX_SETTINGS_FILE_BYTES} max)",
+                meta.len()
+            ),
+        };
+    }
+
+    let mut file = match File::open(&final_path) {
+        Ok(f) => f,
+        Err(err) => {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: format!("open_error: {err}"),
+            };
+        }
+    };
+
+    let mut raw_bytes = Vec::with_capacity(meta.len() as usize);
+    if let Err(err) = file.read_to_end(&mut raw_bytes) {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: format!("read_error: {err}"),
+        };
+    }
+
+    let content = match String::from_utf8(raw_bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: "invalid_utf8_encoding".to_string(),
+            };
+        }
+    };
+
+    parse_settings_str(&content)
+}
+
+pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
+    if content.len() as u64 > MAX_SETTINGS_FILE_BYTES {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: format!(
+                "oversized_settings_payload ({} bytes > {MAX_SETTINGS_FILE_BYTES} max)",
+                content.len()
+            ),
+        };
+    }
+
+    let Some(end_pos) = content.rfind("END\t") else {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: "missing_end_checksum_record".to_string(),
+        };
+    };
+
+    let body_part = &content[..end_pos];
+    let end_line = content[end_pos..].trim();
+    let Some(hex_checksum) = end_line.strip_prefix("END\t") else {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: "malformed_end_record".to_string(),
+        };
+    };
+
+    let expected_sum = match u64::from_str_radix(hex_checksum.trim(), 16) {
+        Ok(v) => v,
+        Err(_) => {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: "invalid_checksum_hex".to_string(),
+            };
+        }
+    };
+
+    let actual_sum = fnv1a_64(body_part.as_bytes());
+    if actual_sum != expected_sum {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: format!(
+                "checksum_mismatch (expected {expected_sum:016X}, actual {actual_sum:016X})"
+            ),
+        };
+    }
+
+    let mut lines = body_part.lines();
+    let Some(header_line) = lines.next() else {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: "empty_settings_file".to_string(),
+        };
+    };
+
+    let Some((magic, ver_str)) = header_line.split_once('\t') else {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: "malformed_magic_header".to_string(),
+        };
+    };
+
+    if magic != SETTINGS_MAGIC {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: format!("unrecognized_magic_header '{magic}'"),
+        };
+    }
+
+    let version = match ver_str.trim().parse::<u32>() {
+        Ok(v) => v,
+        Err(_) => {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: format!("invalid_version_number '{ver_str}'"),
+            };
+        }
+    };
+
+    if version != SETTINGS_FORMAT_VERSION {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: format!(
+                "incompatible_settings_version (found v{version}, supported v{SETTINGS_FORMAT_VERSION})"
+            ),
+        };
+    }
+
+    let mut parsed = BrowserSettings::default();
+    let mut saw_any_pref = false;
+
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, '\t');
+        let tag = parts.next().unwrap_or("");
+        if tag != "PREF" {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: format!("unrecognized_record_tag '{tag}'"),
+            };
+        }
+        let Some(key) = parts.next() else {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: "missing_pref_key".to_string(),
+            };
+        };
+        let Some(val) = parts.next() else {
+            return SettingsLoadOutcome::InvalidOrIncompatible {
+                reason: format!("missing_pref_value_for '{key}'"),
+            };
+        };
+
+        match key.trim() {
+            "search_engine" => {
+                let Some(engine) = SearchEngine::from_tag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("unsupported_search_engine '{val}'"),
+                    };
+                };
+                parsed.search_engine = engine;
+                saw_any_pref = true;
+            }
+            "offer_restore_tabs_at_startup" => {
+                let Some(flag) = parse_bool_flag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("invalid_bool_for_offer_restore_tabs_at_startup '{val}'"),
+                    };
+                };
+                parsed.offer_restore_tabs_at_startup = flag;
+                saw_any_pref = true;
+            }
+            "ask_where_to_save_each_download" => {
+                let Some(flag) = parse_bool_flag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("invalid_bool_for_ask_where_to_save_each_download '{val}'"),
+                    };
+                };
+                parsed.ask_where_to_save_each_download = flag;
+                saw_any_pref = true;
+            }
+            "theme" => {
+                let Some(theme) = BrowserTheme::from_tag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("unsupported_theme '{val}'"),
+                    };
+                };
+                parsed.theme = theme;
+                saw_any_pref = true;
+            }
+            "animations" => {
+                let Some(mode) = AnimationMode::from_tag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("unsupported_animation_mode '{val}'"),
+                    };
+                };
+                parsed.animations = mode;
+                saw_any_pref = true;
+            }
+            "show_bookmarks_bar" => {
+                let Some(flag) = parse_bool_flag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("invalid_bool_for_show_bookmarks_bar '{val}'"),
+                    };
+                };
+                parsed.show_bookmarks_bar = flag;
+                saw_any_pref = true;
+            }
+            unknown => {
+                return SettingsLoadOutcome::InvalidOrIncompatible {
+                    reason: format!("unsupported_preference_key '{unknown}'"),
+                };
+            }
+        }
+    }
+
+    if !saw_any_pref {
+        return SettingsLoadOutcome::InvalidOrIncompatible {
+            reason: "no_preference_records_found".to_string(),
+        };
+    }
+
+    SettingsLoadOutcome::Loaded(parsed)
+}
+
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim() {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Profile-scoped settings store that holds effective preferences in a fixed-size stack struct (`0` heap allocations)
+/// and applies changes only after a successful atomic save to `<profile_dir>\kitbw_settings_v1.dat`.
+pub struct SettingsStore {
+    effective: BrowserSettings,
+}
+
+impl SettingsStore {
+    pub fn new_default() -> Self {
+        Self {
+            effective: BrowserSettings::default(),
+        }
+    }
+
+    /// Loads `<profile_dir>\kitbw_settings_v1.dat` if it exists; otherwise keeps defaults.
+    pub fn load_for_profile(&mut self, profile_dir: &Path) -> SettingsLoadOutcome {
+        let outcome = load_settings_from_disk(profile_dir);
+        match &outcome {
+            SettingsLoadOutcome::Loaded(loaded) => {
+                self.effective = *loaded;
+            }
+            SettingsLoadOutcome::NoSettingsFile
+            | SettingsLoadOutcome::InvalidOrIncompatible { .. } => {
+                self.effective = BrowserSettings::default();
+            }
+        }
+        outcome
+    }
+
+    pub fn effective(&self) -> BrowserSettings {
+        self.effective
+    }
+
+    /// Saves `candidate` atomically to `<profile_dir>\kitbw_settings_v1.dat` and updates `self.effective`
+    /// ONLY if the disk write succeeds. If saving fails, `self.effective` and the last valid file on disk remain unchanged.
+    pub fn apply_and_save(
+        &mut self,
+        profile_dir: &Path,
+        candidate: BrowserSettings,
+    ) -> Result<BrowserSettings, String> {
+        save_settings_atomic(profile_dir, &candidate)?;
+        self.effective = candidate;
+        Ok(self.effective)
+    }
+
+    /// Restores all preferences to `BrowserSettings::default()` and persists them atomically.
+    /// If saving fails, retains the current `self.effective` settings and the last valid file on disk.
+    pub fn restore_defaults_and_save(
+        &mut self,
+        profile_dir: &Path,
+    ) -> Result<BrowserSettings, String> {
+        let defaults = BrowserSettings::default();
+        self.apply_and_save(profile_dir, defaults)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_settings_defaults_roundtrip_and_restore_defaults() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kitbw_unit_settings_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp settings dir");
+
+        let mut store = SettingsStore::new_default();
+        let initial_outcome = store.load_for_profile(&tmp_dir);
+        assert_eq!(initial_outcome, SettingsLoadOutcome::NoSettingsFile);
+        assert_eq!(store.effective(), BrowserSettings::default());
+        assert_eq!(store.effective().search_engine, SearchEngine::Bing);
+        assert!(store.effective().offer_restore_tabs_at_startup);
+        assert!(!store.effective().ask_where_to_save_each_download);
+        assert_eq!(store.effective().theme, BrowserTheme::Graphite);
+        assert_eq!(store.effective().animations, AnimationMode::System);
+
+        // Update all preferences and persist atomically
+        let custom = BrowserSettings {
+            search_engine: SearchEngine::Google,
+            offer_restore_tabs_at_startup: false,
+            ask_where_to_save_each_download: true,
+            theme: BrowserTheme::Midnight,
+            animations: AnimationMode::On,
+            show_bookmarks_bar: true,
+        };
+        store
+            .apply_and_save(&tmp_dir, custom)
+            .expect("atomic settings save should succeed");
+        assert_eq!(store.effective(), custom);
+
+        // Reload in a second store instance
+        let mut store2 = SettingsStore::new_default();
+        let reload_outcome = store2.load_for_profile(&tmp_dir);
+        assert_eq!(reload_outcome, SettingsLoadOutcome::Loaded(custom));
+        assert_eq!(store2.effective(), custom);
+
+        // Restore defaults
+        let restored = store2
+            .restore_defaults_and_save(&tmp_dir)
+            .expect("restore defaults should succeed");
+        assert_eq!(restored, BrowserSettings::default());
+
+        let mut store3 = SettingsStore::new_default();
+        assert_eq!(
+            store3.load_for_profile(&tmp_dir),
+            SettingsLoadOutcome::Loaded(BrowserSettings::default())
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_settings_failed_write_retains_effective_and_valid_file_and_rejects_malformed() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("kitbw_unit_settings_faults_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).expect("create temp settings dir");
+
+        let mut store = SettingsStore::new_default();
+        let saved_initial = BrowserSettings {
+            search_engine: SearchEngine::Bing,
+            offer_restore_tabs_at_startup: false,
+            ask_where_to_save_each_download: true,
+            theme: BrowserTheme::Graphite,
+            animations: AnimationMode::System,
+            show_bookmarks_bar: false,
+        };
+        store
+            .apply_and_save(&tmp_dir, saved_initial)
+            .expect("save initial settings");
+
+        let disk_bytes_before =
+            fs::read(settings_file_path(&tmp_dir)).expect("read valid settings file");
+
+        // Block the .tmp path with a directory so save_settings_atomic fails
+        let tmp_blocker = settings_tmp_file_path(&tmp_dir);
+        fs::create_dir_all(&tmp_blocker).expect("create directory blocking .tmp");
+
+        let failed_attempt = BrowserSettings {
+            search_engine: SearchEngine::Google,
+            offer_restore_tabs_at_startup: true,
+            ask_where_to_save_each_download: false,
+            theme: BrowserTheme::Midnight,
+            animations: AnimationMode::Off,
+            show_bookmarks_bar: false,
+        };
+        let res = store.apply_and_save(&tmp_dir, failed_attempt);
+        assert!(res.is_err(), "save should fail when .tmp is blocked");
+
+        // Effective in-memory settings and on-disk file must remain unchanged
+        assert_eq!(store.effective(), saved_initial);
+        let disk_bytes_after =
+            fs::read(settings_file_path(&tmp_dir)).expect("read valid settings file after failure");
+        assert_eq!(disk_bytes_before, disk_bytes_after);
+
+        let _ = fs::remove_dir_all(&tmp_blocker);
+
+        // Test malformed / unsupported / oversized files fall back cleanly to defaults
+        fs::write(
+            settings_file_path(&tmp_dir),
+            b"KITBW_SETTINGS\t1\nPREF\tsearch_engine\tinvalid_engine\nEND\t0000000000000000\n",
+        )
+        .expect("write corrupted file");
+        let mut corrupt_store = SettingsStore::new_default();
+        let corrupt_outcome = corrupt_store.load_for_profile(&tmp_dir);
+        assert!(matches!(
+            corrupt_outcome,
+            SettingsLoadOutcome::InvalidOrIncompatible { .. }
+        ));
+        assert_eq!(corrupt_store.effective(), BrowserSettings::default());
+
+        // Oversized file (> 16 KiB)
+        let oversized = vec![b'A'; (MAX_SETTINGS_FILE_BYTES as usize) + 128];
+        fs::write(settings_file_path(&tmp_dir), &oversized).expect("write oversized file");
+        let oversized_outcome = corrupt_store.load_for_profile(&tmp_dir);
+        assert!(matches!(
+            oversized_outcome,
+            SettingsLoadOutcome::InvalidOrIncompatible { .. }
+        ));
+        assert_eq!(corrupt_store.effective(), BrowserSettings::default());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_settings_legacy_profile_loads_graphite_and_system_defaults() {
+        let mut legacy = String::from(
+            "KITBW_SETTINGS\t1\nPREF\tsearch_engine\tgoogle\nPREF\toffer_restore_tabs_at_startup\t0\nPREF\task_where_to_save_each_download\t1\n",
+        );
+        let sum = fnv1a_64(legacy.as_bytes());
+        legacy.push_str(&format!("END\t{sum:016X}\n"));
+        match parse_settings_str(&legacy) {
+            SettingsLoadOutcome::Loaded(s) => {
+                assert_eq!(s.search_engine, SearchEngine::Google);
+                assert!(!s.offer_restore_tabs_at_startup);
+                assert!(s.ask_where_to_save_each_download);
+                assert_eq!(s.theme, BrowserTheme::Graphite);
+                assert_eq!(s.animations, AnimationMode::System);
+            }
+            other => panic!("expected legacy settings to load cleanly, got {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,26 @@
+# Build outputs
+/target/
+
+# Local development report and release packages
+/REPORT.md
+/release/
+
+# Local benchmark captures, raw logs, and test profiles (curated public harness is allowlisted below)
+/benchmarks/*
+!/benchmarks/README.md
+!/benchmarks/public/
+!/benchmarks/public/**
+
+# Editor / IDE settings
+/.vscode/
+
+# Compiled binaries, libraries, and temporary artifacts
+*.exe
+*.dll
+*.pdb
+*.zip
+*.log
+*.jsonl
+*.tmp
+*.bak
+kitbw_wv2_udf_*

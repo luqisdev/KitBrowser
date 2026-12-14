@@ -1,0 +1,151 @@
+{
+  "historical_note": "Historical Phase 2 benchmark (KitBW 0.1.0 vs. Chrome for Testing 156.0.8078.4). Does not measure current KitBrowser against consumer Google Chrome.",
+  "generated_at_utc": "2026-11-24T17:14:03.5174932Z",
+  "runs_per_configuration": 5,
+  "settle_seconds": 4,
+  "metric": "Private Working Set (MiB), 1 MiB = 1,048,576 bytes",
+  "standard_google_chrome_installed": false,
+  "chromium_browser_measured": "Google Chrome for Testing (ms-playwright/chromium-1248)",
+  "chromium_version": "156.0.8078.4",
+  "scenario": "visited_20tabs_sequential",
+  "configurations": {
+    "kitbw_control": {
+      "runs": 5,
+      "all_20_pages_ready": true,
+      "host_pws_mib": {
+        "Count": 5,
+        "Median": 4.23,
+        "Min": 4.18,
+        "Max": 4.24,
+        "Mean": 4.22
+      },
+      "webview2_pws_mib": {
+        "Count": 5,
+        "Median": 96.4,
+        "Min": 86.66,
+        "Max": 97.64,
+        "Mean": 94.69
+      },
+      "total_pws_mib": {
+        "Count": 5,
+        "Median": 100.61,
+        "Min": 90.89,
+        "Max": 101.87,
+        "Mean": 98.91
+      },
+      "total_process_count": {
+        "Count": 5,
+        "Median": 7,
+        "Min": 7,
+        "Max": 7,
+        "Mean": 7
+      },
+      "reopen_nav_completed_ms": {
+        "Count": 5,
+        "Median": 191.19,
+        "Min": 152.29,
+        "Max": 261.72,
+        "Mean": 196.15
+      },
+      "reopen_page_ready_ms": {
+        "Count": 5,
+        "Median": 200.85,
+        "Min": 158.24,
+        "Max": 275.53,
+        "Mean": 206.38
+      }
+    },
+    "playwright_chromium_cft_memsaver_normal": {
+      "runs": 5,
+      "all_20_pages_ready": true,
+      "host_pws_mib": {
+        "Count": 5,
+        "Median": 0,
+        "Min": 0,
+        "Max": 0,
+        "Mean": 0
+      },
+      "webview2_pws_mib": {
+        "Count": 5,
+        "Median": 0,
+        "Min": 0,
+        "Max": 0,
+        "Mean": 0
+      },
+      "total_pws_mib": {
+        "Count": 5,
+        "Median": 580.19,
+        "Min": 567.74,
+        "Max": 589.38,
+        "Mean": 577.94
+      },
+      "total_process_count": {
+        "Count": 5,
+        "Median": 32,
+        "Min": 31,
+        "Max": 32,
+        "Mean": 31.6
+      },
+      "reopen_nav_completed_ms": {
+        "Count": 5,
+        "Median": 117.43,
+        "Min": 88.59,
+        "Max": 137.56,
+        "Mean": 113.23
+      },
+      "reopen_page_ready_ms": {
+        "Count": 5,
+        "Median": 117.43,
+        "Min": 88.59,
+        "Max": 137.56,
+        "Mean": 113.23
+      }
+    },
+    "playwright_chromium_cft_memsaver_off": {
+      "runs": 5,
+      "all_20_pages_ready": true,
+      "host_pws_mib": {
+        "Count": 5,
+        "Median": 0,
+        "Min": 0,
+        "Max": 0,
+        "Mean": 0
+      },
+      "webview2_pws_mib": {
+        "Count": 5,
+        "Median": 0,
+        "Min": 0,
+        "Max": 0,
+        "Mean": 0
+      },
+      "total_pws_mib": {
+        "Count": 5,
+        "Median": 575.82,
+        "Min": 570.82,
+        "Max": 585.46,
+        "Mean": 577.14
+      },
+      "total_process_count": {
+        "Count": 5,
+        "Median": 31,
+        "Min": 31,
+        "Max": 32,
+        "Mean": 31.4
+      },
+      "reopen_nav_completed_ms": {
+        "Count": 5,
+        "Median": 100.74,
+        "Min": 89.98,
+        "Max": 125.26,
+        "Mean": 107.51
+      },
+      "reopen_page_ready_ms": {
+        "Count": 5,
+        "Median": 100.74,
+        "Min": 89.98,
+        "Max": 125.26,
+        "Mean": 107.51
+      }
+    }
+  }
+}

@@ -1,0 +1,104 @@
+{
+  "description": "Sanitized 5-run Private Working Set (MiB) medians comparing KitBW 1.0.0-prerelease.2, 1.0.0-prerelease.3, and 1.0.0-prerelease.4 on the simple-page workload (totals include host + attributable WebView2 processes).",
+  "runs_per_build": 5,
+  "fixture": "benchmarks/public/fixtures/simple.html",
+  "metric": "Private Working Set (MiB)",
+  "builds": {
+    "KitBW 1.0.0-prerelease.2": {
+      "loaded_simple_page": {
+        "host": 3.41,
+        "browser": 30.97,
+        "gpu": 62.03,
+        "renderer": 19.05,
+        "renderer_cnt": 1,
+        "other_wv2": 21.63,
+        "wv2_cnt": 6,
+        "total": 137.14
+      },
+      "settled_parked_blank_tab": {
+        "host": 3.38,
+        "browser": 0,
+        "gpu": 0,
+        "renderer": 0,
+        "renderer_cnt": 0,
+        "other_wv2": 0,
+        "wv2_cnt": 0,
+        "total": 3.38
+      },
+      "after_close_final_web_tab": {
+        "host": 3.46,
+        "browser": 0,
+        "gpu": 0,
+        "renderer": 0,
+        "renderer_cnt": 0,
+        "other_wv2": 0,
+        "wv2_cnt": 0,
+        "total": 3.46
+      }
+    },
+    "KitBW 1.0.0-prerelease.3": {
+      "loaded_simple_page": {
+        "host": 3.46,
+        "browser": 32.27,
+        "gpu": 62.25,
+        "renderer": 36.73,
+        "renderer_cnt": 2,
+        "other_wv2": 21.81,
+        "wv2_cnt": 7,
+        "total": 156.76
+      },
+      "settled_parked_blank_tab": {
+        "host": 3.46,
+        "browser": 32.49,
+        "gpu": 58.21,
+        "renderer": 17.64,
+        "renderer_cnt": 1,
+        "other_wv2": 21.85,
+        "wv2_cnt": 6,
+        "total": 133.94
+      },
+      "after_close_final_web_tab": {
+        "host": 3.5,
+        "browser": 0,
+        "gpu": 0,
+        "renderer": 0,
+        "renderer_cnt": 0,
+        "other_wv2": 0,
+        "wv2_cnt": 0,
+        "total": 3.5
+      }
+    },
+    "KitBW 1.0.0-prerelease.4": {
+      "loaded_simple_page": {
+        "host": 3.41,
+        "browser": 30.82,
+        "gpu": 62.04,
+        "renderer": 20.05,
+        "renderer_cnt": 1,
+        "other_wv2": 21.64,
+        "wv2_cnt": 6,
+        "total": 137.94
+      },
+      "settled_parked_blank_tab": {
+        "host": 3.5,
+        "browser": 32.51,
+        "gpu": 58.09,
+        "renderer": 17.61,
+        "renderer_cnt": 1,
+        "other_wv2": 21.69,
+        "wv2_cnt": 6,
+        "total": 133.4
+      },
+      "after_close_final_web_tab": {
+        "host": 3.49,
+        "browser": 0,
+        "gpu": 0,
+        "renderer": 0,
+        "renderer_cnt": 0,
+        "other_wv2": 0,
+        "wv2_cnt": 0,
+        "total": 3.49
+      }
+    }
+  }
+}

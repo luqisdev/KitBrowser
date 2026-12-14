@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>KitBW Two-Piece K Monogram (Full Color)</title>
+  <!-- Piece 1: Short upright rounded stem -->
+  <rect x="11" y="10" width="13" height="44" rx="5.5" fill="#EEF0F6"/>
+  <!-- Piece 2: Folded diagonal chevron/ribbon with negative space gap forming K -->
+  <path d="M53 10 H38.5 L26.5 29.5 Q25 32 26.5 34.5 L38.5 54 H53 L39.5 32 Z" fill="#B6A9F5"/>
+</svg>

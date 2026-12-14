@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>KitBW Mark — Exploration C (Docked Tab Cap, Primary Master)</title>
+  <!-- Docked rounded browser-tab silhouette -->
+  <path d="M14 8 H50 A10 10 0 0 1 60 18 V48 A8 8 0 0 1 52 56 H12 A8 8 0 0 1 4 48 V18 A10 10 0 0 1 14 8 Z" fill="#1A1C24"/>
+  <!-- Soft lavender tab-top accent cap -->
+  <path d="M14 8 H50 A10 10 0 0 1 60 18 V19 H4 V18 A10 10 0 0 1 14 8 Z" fill="#B6A9F5"/>
+  <!-- Crisp subtle edge -->
+  <path d="M14 9 H50 A9 9 0 0 1 59 18 V48 A7 7 0 0 1 52 55 H12 A7 7 0 0 1 5 48 V18 A9 9 0 0 1 14 9 Z" fill="none" stroke="#3E4254" stroke-width="2"/>
+  <!-- Bold geometric K: vertical stem in primary light, diagonals in soft lavender -->
+  <rect x="19" y="24" width="8" height="25" rx="2" fill="#EEF0F6"/>
+  <path d="M27 36 L41 24 H49 L34 36.5 L49.5 49 H41 L27 37.5 Z" fill="#B6A9F5"/>
+</svg>
