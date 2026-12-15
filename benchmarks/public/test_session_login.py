@@ -141,7 +141,7 @@ def run_login_flows(exe_path: str):
     prof.mkdir(parents=True, exist_ok=True)
     log_path = work_dir / "events.jsonl"
 
-    proc = subprocess.Popen([exe_path, "--profile-dir", str(prof), "--log", str(log_path)])
+    proc = subprocess.Popen([exe_path, "--profile-dir", str(prof), "--bench-log", str(log_path)])
     try:
         hwnd = find_main_hwnd(proc.pid)
         if hwnd == 0:

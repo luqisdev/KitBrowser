@@ -3,7 +3,7 @@
 **KitBrowser** (`kitbw.exe`) is a lightweight, low-memory native Windows x64 web browser built with Rust, Win32, and Microsoft Edge WebView2. It defers WebView2 initialization until navigation, enforces at most one live WebView2 controller per browsing window, and parks background tabs to keep memory usage low.
 
 > [!IMPORTANT]
-> **Prerelease & Distribution Status:** KitBrowser is currently at `1.0.0-prerelease.6`. Public binary distribution remains **pending** while the GPLv3 compatibility audit for `WebView2Loader.dll` (see [Windows Distribution Audit](#windows-distribution-audit)) is resolved.
+> **Release Review Status:** KitBrowser `1.0.0` packages are staged for final review under `GPL-3.0-only` with a narrow GPLv3 Section 7 additional permission ([ADDITIONAL-PERMISSIONS.md](ADDITIONAL-PERMISSIONS.md)) for `WebView2Loader.dll` (`1.0.3800.47`). Public release publication remains pending final review.
 
 ## Why KitBrowser?
 
@@ -38,7 +38,7 @@ KitBrowser is built for Windows x64 users who want a lightweight, open-source (`
 
 ## License
 
-KitBrowser's own source code (`src/`, `build.rs`, build/installer scripts, and project documentation) is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)**. See [LICENSE](LICENSE) for the complete official GPLv3 text. Existing copyright and attribution notices are preserved.
+KitBrowser's own source code (`src/`, `build.rs`, build/installer scripts, and project documentation) is licensed under the **GNU General Public License v3.0 only (`GPL-3.0-only`)** with a narrow GPLv3 Section 7 additional permission for `WebView2Loader.dll`. See [LICENSE](LICENSE) for the complete official GPLv3 text and [ADDITIONAL-PERMISSIONS.md](ADDITIONAL-PERMISSIONS.md) for the Section 7 permission scope and conditions. Existing copyright and attribution notices are preserved.
 
 ### Third-Party Code, Bundled Libraries, and Artwork
 
@@ -50,21 +50,21 @@ KitBrowser's own source code (`src/`, `build.rs`, build/installer scripts, and p
 - **Project Artwork & Brand Assets:**
   - Original KitBrowser monogram, wordmark, icon files, and installer wizard graphics in `assets/brand/` and `installer/wizard_*.bmp` (including generator scripts `assets/brand/*.py` and `installer/generate_wizard_assets.py`) are original KitBrowser project assets.
 - **External / Proprietary Runtime Components:**
-  - `WebView2Loader.dll` (bundled alongside `kitbw.exe` from the Microsoft Edge WebView2 SDK via `webview2-com-sys`) is a proprietary Microsoft binary subject to the Microsoft Edge WebView2 SDK License Terms.
+  - `WebView2Loader.dll` (`1.0.3800.47`, `SHA-256: 86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`, bundled from `Microsoft.Web.WebView2` `1.0.3800.47` via `webview2-com-sys`) is licensed by Microsoft Corporation under the BSD 3-Clause terms and third-party notices in [WEBVIEW2-LICENSE.txt](assets/legal/WEBVIEW2-LICENSE.txt) and [WEBVIEW2-NOTICE.txt](assets/legal/WEBVIEW2-NOTICE.txt).
   - **Microsoft Edge WebView2 Runtime** is a separate system/user-installed Microsoft component (not bundled with KitBrowser).
 
 ## Windows Distribution Audit
 
-Before publishing public Windows binaries under `GPL-3.0-only`:
+Windows `1.0.0` binary packages (`KitBrowser-Setup-x64-1.0.0.exe` and `KitBrowser-Portable-x64-1.0.0.zip`) include:
 
 1. **Rust Dependencies (Compatible):** All 21 crates in `Cargo.lock` are licensed under `MIT`, `MIT OR Apache-2.0`, or `(MIT OR Apache-2.0) AND Unicode-3.0`, which are compatible with `GPL-3.0-only`.
-2. **Installer Assets & Scripts (Compatible):** `installer/KitBrowser-prerelease.iss` and `installer/wizard_*.bmp` are KitBrowser project-owned; Inno Setup is only the installer compiler/wrapper.
-3. **WebView2 Evergreen Runtime (Compatible as Separate OS/User Dependency):** Not bundled in the portable ZIP or installer; invoked via standard COM/system runtime interfaces.
-4. **`WebView2Loader.dll` (UNRESOLVED BLOCKER):** `WebView2Loader.dll` is redistributed inside the Windows binary package without GPLv3 Corresponding Source under proprietary Microsoft WebView2 SDK terms, which do not permit relicensing or source distribution under `GPL-3.0-only`. Until this is resolved (for example, by removing `WebView2Loader.dll` redistribution and loading the system WebView2/Edge loader dynamically or obtaining a valid GPLv3-compatible distribution path), **public binary distribution of KitBrowser remains pending**.
+2. **Installer Assets & Scripts (Compatible):** `installer/KitBrowser-1.0.0.iss` and `installer/wizard_*.bmp` are KitBrowser project-owned; Inno Setup is only the installer compiler/wrapper.
+3. **WebView2 Evergreen Runtime (Separate OS/User Dependency):** Not bundled in the portable ZIP or installer; invoked via standard COM/system runtime interfaces.
+4. **`WebView2Loader.dll` (`1.0.3800.47`, Covered by Section 7 Permission + Microsoft Notices):** Distributed under Microsoft's BSD 3-Clause terms with [WEBVIEW2-LICENSE.txt](assets/legal/WEBVIEW2-LICENSE.txt) and [WEBVIEW2-NOTICE.txt](assets/legal/WEBVIEW2-NOTICE.txt) included in both the portable ZIP and installer, paired with KitBrowser's GPLv3 Section 7 additional permission in [ADDITIONAL-PERMISSIONS.md](ADDITIONAL-PERMISSIONS.md).
 
 ## Obtaining Matching Corresponding Source
 
-Each staged prerelease build has a matching Corresponding Source archive (`release/kitbrowser-src-<version>.zip`) containing the exact `src/`, `assets/`, `installer/`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, `LICENSE`, and `README.md` used to compile that build (excluding `target/` and `release/` binaries). Once the official public Git repository URL is confirmed, the exact commit tag and source tarball will also be published alongside each release.
+The complete matching Corresponding Source for `1.0.0` (`src/`, `assets/`, `installer/`, `benchmarks/README.md`, `benchmarks/public/`, `Cargo.toml`, `Cargo.lock`, `build.rs`, `rust-toolchain.toml`, `.gitignore`, `LICENSE`, `ADDITIONAL-PERMISSIONS.md`, and `README.md`, excluding `target/` and `release/`) is archived as `KitBrowser-src-1.0.0.zip` and hosted in the public repository at https://github.com/luqisdev/KitBrowser.
 
 ## Building from Source (Windows x64)
 
@@ -80,10 +80,10 @@ cargo test
 cargo build --release
 ```
 
-To build the prerelease installer after staging `release/kitbrowser-win-x64-prerelease-v6/`:
+To build the `1.0.0` installer after staging `release/kitbrowser-win-x64-1.0.0/`:
 
 ```powershell
-& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\KitBrowser-prerelease.iss
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\KitBrowser-1.0.0.iss
 ```
 
 ## Testing and Performance

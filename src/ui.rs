@@ -478,7 +478,7 @@ struct LayoutMetrics {
     st_panel_close_btn_rect: RECT,
     st_sidebar_rect: RECT,
     st_main_pane_rect: RECT,
-    st_cat_rects: [RECT; 6],
+    st_cat_rects: [RECT; 7],
     st_priv_chk_history_rect: RECT,
     st_priv_chk_cookies_rect: RECT,
     st_priv_chk_cache_rect: RECT,
@@ -3023,9 +3023,9 @@ impl BrowserApp {
                 let usable_w =
                     (self.layout.st_sidebar_rect.right - self.layout.st_sidebar_rect.left).max(160);
                 let gap = self.layout.scale(5);
-                let pill_w = ((usable_w - gap * 5) / 6).max(32);
+                let pill_w = ((usable_w - gap * 6) / 7).max(32);
                 let mut cx = self.layout.st_sidebar_rect.left;
-                for i in 0..6 {
+                for i in 0..7 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: cx,
                         top: cat_top,
@@ -3052,7 +3052,7 @@ impl BrowserApp {
                 let cat_h = self.layout.scale(34);
                 let cat_gap = self.layout.scale(6);
                 let mut cy = self.layout.st_sidebar_rect.top + self.layout.scale(42);
-                for i in 0..6 {
+                for i in 0..7 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: self.layout.st_sidebar_rect.left,
                         top: cy,
@@ -3158,6 +3158,10 @@ impl BrowserApp {
             }
             if show_download {
                 total_h += sec_h + row_h + row_gap;
+            }
+            if !searching && self.settings_selected_category == 6 {
+                // 3 group headers + 18 compact shortcut rows
+                total_h += sec_h * 3 + self.layout.scale(26) * 18 + self.layout.scale(24);
             }
             let view_h = (list_bottom - list_top).max(60);
             self.layout.st_max_scroll = (total_h - view_h).max(0);
@@ -3488,7 +3492,7 @@ impl BrowserApp {
             self.layout.st_panel_close_btn_rect = RECT::default();
             self.layout.st_sidebar_rect = RECT::default();
             self.layout.st_main_pane_rect = RECT::default();
-            self.layout.st_cat_rects = [RECT::default(); 6];
+            self.layout.st_cat_rects = [RECT::default(); 7];
             self.layout.st_row_theme_rect = RECT::default();
             self.layout.st_theme_graphite_btn_rect = RECT::default();
             self.layout.st_theme_midnight_btn_rect = RECT::default();
@@ -6211,7 +6215,7 @@ impl BrowserApp {
     }
 
     pub fn select_settings_category(&mut self, cat: usize) {
-        let target = cat.min(5);
+        let target = cat.min(6);
         let prev_cat = self.settings_selected_category;
         let prev_bar_y = self.animated_st_cat_indicator_pos(prev_cat);
         self.settings_selected_category = target;
@@ -6251,7 +6255,7 @@ impl BrowserApp {
     }
 
     fn animated_st_cat_indicator_pos(&self, cat: usize) -> f32 {
-        let target = cat.min(5) as f32;
+        let target = cat.min(6) as f32;
         if let Some((from_pos, start)) = self.ui_anim.st_cat_anim {
             let now = self.anim_now();
             let t = (now.duration_since(start).as_secs_f32() * 1000.0 / ANIM_SETTINGS_CAT_MS)
@@ -11342,12 +11346,12 @@ impl BrowserApp {
         if !ctrl_down && !alt_down && self.is_settings_tab_active() && !self.settings_search_focused
         {
             if !shift_down && vk == VK_PRIOR.0 {
-                let next = (self.settings_selected_category + 5) % 6;
+                let next = (self.settings_selected_category + 6) % 7;
                 self.select_settings_category(next);
                 return true;
             }
             if !shift_down && vk == VK_NEXT.0 {
-                let next = (self.settings_selected_category + 1) % 6;
+                let next = (self.settings_selected_category + 1) % 7;
                 self.select_settings_category(next);
                 return true;
             }
@@ -18247,6 +18251,7 @@ impl BrowserApp {
             "Downloads",
             "Privacy & site data",
             "About KitBrowser",
+            "Keyboard shortcuts",
         ];
         for (i, label) in categories.iter().enumerate() {
             let cat_rc = self.layout.st_cat_rects[i];
@@ -19445,6 +19450,129 @@ impl BrowserApp {
                     pal.text_secondary,
                     DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
                 );
+            }
+        }
+
+        if self.settings_selected_category == 6 && self.settings_search_query.trim().is_empty() {
+            let mp = self.layout.st_main_pane_rect;
+            let list_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(48);
+            let list_bottom = (mp.bottom - self.layout.scale(10)).max(list_top + 40);
+            let scroll = self
+                .settings_scroll_offset
+                .clamp(0, self.layout.st_max_scroll);
+            let mut cur_y = list_top - scroll + self.settings_content_slide_px();
+            let row_h = self.layout.scale(26);
+            let sec_h = self.layout.scale(28);
+            let key_w = self.layout.scale(148).min((mp.right - mp.left) * 42 / 100);
+            let saved_dc = unsafe { windows::Win32::Graphics::Gdi::SaveDC(hdc) };
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::IntersectClipRect(
+                    hdc,
+                    mp.left,
+                    list_top,
+                    mp.right,
+                    list_bottom,
+                );
+            }
+            let groups: &[(&str, &[(&str, &str)])] = &[
+                (
+                    "Tabs & Windows",
+                    &[
+                        ("New tab", "Ctrl+T"),
+                        ("Close active tab", "Ctrl+W"),
+                        ("Reopen closed tab / restore session", "Ctrl+Shift+T"),
+                        ("Tab search", "Ctrl+Shift+A"),
+                        ("Next / previous tab", "Ctrl+Tab / Ctrl+Shift+Tab"),
+                        ("Jump to tab (9 = last)", "Ctrl+1 .. Ctrl+9"),
+                        ("New Private window", "Ctrl+Shift+N"),
+                    ],
+                ),
+                (
+                    "Navigation & View",
+                    &[
+                        ("Focus address bar", "Ctrl+L"),
+                        ("Back / Forward", "Alt+Left / Alt+Right"),
+                        ("Reload page", "F5"),
+                        ("Toggle Full Screen", "F11"),
+                        ("Zoom in / out / reset", "Ctrl++ / Ctrl+- / Ctrl+0"),
+                        ("Print / Save as PDF", "Ctrl+P"),
+                    ],
+                ),
+                (
+                    "Panels & Tools",
+                    &[
+                        ("Find in page / Next match", "Ctrl+F / F3"),
+                        ("Bookmark current page", "Ctrl+D"),
+                        ("Bookmarks panel / bar", "Ctrl+Shift+O / Ctrl+Shift+B"),
+                        ("History / Downloads", "Ctrl+H / Ctrl+J"),
+                        ("Settings / Browser menu", "Ctrl+, / F10"),
+                    ],
+                ),
+            ];
+            for (group_title, items) in groups {
+                let mut hdr_rc = RECT {
+                    left: mp.left + self.layout.scale(6),
+                    top: cur_y,
+                    right: mp.right - self.layout.scale(6),
+                    bottom: cur_y + sec_h,
+                };
+                draw_text_line(
+                    hdc,
+                    group_title,
+                    &mut hdr_rc,
+                    self.fonts.ui_bold_font,
+                    pal.accent,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                cur_y += sec_h;
+                for (idx, (label, keys)) in items.iter().enumerate() {
+                    let row_rc = RECT {
+                        left: mp.left + self.layout.scale(6),
+                        top: cur_y,
+                        right: mp.right - self.layout.scale(6),
+                        bottom: cur_y + row_h,
+                    };
+                    if idx % 2 == 0 {
+                        draw_round_box(hdc, row_rc, self.layout.scale(6), pal.bg_card, pal.bg_card);
+                    }
+                    let mut lbl_rc = RECT {
+                        left: row_rc.left + self.layout.scale(10),
+                        top: row_rc.top,
+                        right: (row_rc.right - key_w - self.layout.scale(12)).max(row_rc.left + 40),
+                        bottom: row_rc.bottom,
+                    };
+                    draw_text_line(
+                        hdc,
+                        label,
+                        &mut lbl_rc,
+                        self.fonts.small_font,
+                        pal.text_primary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let mut key_rc = RECT {
+                        left: lbl_rc.right + self.layout.scale(8),
+                        top: row_rc.top,
+                        right: row_rc.right - self.layout.scale(10),
+                        bottom: row_rc.bottom,
+                    };
+                    draw_text_line(
+                        hdc,
+                        keys,
+                        &mut key_rc,
+                        self.fonts.small_font,
+                        pal.text_secondary,
+                        windows::Win32::Graphics::Gdi::DT_RIGHT
+                            | DT_VCENTER
+                            | DT_SINGLELINE
+                            | DT_END_ELLIPSIS
+                            | DT_NOPREFIX,
+                    );
+                    cur_y += row_h;
+                }
+                cur_y += self.layout.scale(8);
+            }
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_dc);
             }
         }
     }
