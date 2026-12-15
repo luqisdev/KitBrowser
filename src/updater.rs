@@ -3,8 +3,9 @@ use std::ffi::c_void;
 use std::ptr;
 
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Production update feed is intentionally unconfigured until an official machine-readable HTTPS host is chosen.
-pub const DEFAULT_UPDATE_FEED_URL: Option<&str> = None;
+/// Official stable GitHub Releases API endpoint for KitBrowser.
+pub const DEFAULT_UPDATE_FEED_URL: Option<&str> =
+    Some("https://api.github.com/repos/luqisdev/KitBrowser/releases/latest");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateCheckOutcome {
@@ -139,16 +140,39 @@ pub fn is_newer_version(current: &str, candidate: &str) -> Option<bool> {
     Some(cand > cur)
 }
 
-pub fn is_allowed_feed_url(url: &str) -> bool {
+pub fn is_loopback_feed_url(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("https://")
-        || lower.starts_with("http://127.0.0.1:")
+    lower.starts_with("http://127.0.0.1:")
         || lower.starts_with("http://127.0.0.1/")
         || lower.starts_with("http://localhost:")
         || lower.starts_with("http://localhost/")
 }
 
+pub fn is_allowed_feed_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || is_loopback_feed_url(&lower)
+}
+
+pub fn is_allowed_download_url_for_feed(url: &str, allow_loopback: bool) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) || trimmed.contains('@') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://github.com/luqisdev/kitbrowser/releases/")
+        || (allow_loopback && is_loopback_feed_url(&lower))
+}
+
+#[cfg(test)]
 pub fn parse_update_manifest(body: &str, current_version: &str) -> UpdateCheckOutcome {
+    parse_update_manifest_for_feed(body, current_version, false)
+}
+
+pub fn parse_update_manifest_for_feed(
+    body: &str,
+    current_version: &str,
+    allow_loopback_download: bool,
+) -> UpdateCheckOutcome {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return UpdateCheckOutcome::InvalidResponse {
@@ -161,11 +185,13 @@ pub fn parse_update_manifest(body: &str, current_version: &str) -> UpdateCheckOu
     let mut notes_val = String::new();
 
     if trimmed.starts_with('{') {
-        version_val = extract_json_string_field(trimmed, "version")
-            .or_else(|| extract_json_string_field(trimmed, "tag_name"));
-        url_val = extract_json_string_field(trimmed, "url")
-            .or_else(|| extract_json_string_field(trimmed, "html_url"));
-        notes_val = extract_json_string_field(trimmed, "notes").unwrap_or_default();
+        version_val = extract_top_level_json_string_field(trimmed, "tag_name")
+            .or_else(|| extract_top_level_json_string_field(trimmed, "version"));
+        url_val = extract_top_level_json_string_field(trimmed, "html_url")
+            .or_else(|| extract_top_level_json_string_field(trimmed, "url"));
+        notes_val = extract_top_level_json_string_field(trimmed, "body")
+            .or_else(|| extract_top_level_json_string_field(trimmed, "notes"))
+            .unwrap_or_default();
     } else {
         for line in trimmed.lines() {
             let Some((k, v)) = line.split_once('=') else {
@@ -202,9 +228,9 @@ pub fn parse_update_manifest(body: &str, current_version: &str) -> UpdateCheckOu
             detail: "Missing download page URL in update manifest.".to_string(),
         };
     };
-    if !is_allowed_feed_url(&download_url) {
+    if !is_allowed_download_url_for_feed(&download_url, allow_loopback_download) {
         return UpdateCheckOutcome::InvalidResponse {
-            detail: "Update download URL must use HTTPS.".to_string(),
+            detail: "Update download URL must be an HTTPS release page under github.com/luqisdev/KitBrowser/releases/.".to_string(),
         };
     }
 
@@ -215,35 +241,87 @@ pub fn parse_update_manifest(body: &str, current_version: &str) -> UpdateCheckOu
     }
 }
 
-fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let idx = json.find(&needle)?;
-    let mut rest = json[idx + needle.len()..].trim_start();
-    if !rest.starts_with(':') {
+fn parse_json_string_at(bytes: &[u8], start_quote: usize) -> Option<(String, usize)> {
+    if bytes.get(start_quote).copied() != Some(b'"') {
         return None;
     }
-    rest = rest[1..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    rest = &rest[1..];
+    let mut i = start_quote + 1;
     let mut out = String::new();
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(esc) = chars.next() {
-                match esc {
-                    '"' => out.push('"'),
-                    '\\' => out.push('\\'),
-                    '/' => out.push('/'),
-                    'n' => out.push('\n'),
-                    _ => out.push(esc),
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                other => out.push(other as char),
+            }
+            i += 1;
+        } else if b == b'"' {
+            return Some((out, i + 1));
+        } else {
+            let rest = std::str::from_utf8(&bytes[i..]).ok()?;
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn extract_top_level_json_string_field(json: &str, key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    let mut obj_depth = 0i32;
+    let mut arr_depth = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                obj_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                obj_depth -= 1;
+                i += 1;
+            }
+            b'[' => {
+                arr_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                arr_depth -= 1;
+                i += 1;
+            }
+            b'"' => {
+                let (s, next_i) = parse_json_string_at(bytes, i)?;
+                i = next_i;
+                if obj_depth == 1 && arr_depth == 0 {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j).copied() == Some(b':') {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if s == key && bytes.get(j).copied() == Some(b'"') {
+                            let (val, _) = parse_json_string_at(bytes, j)?;
+                            return Some(val);
+                        }
+                    }
                 }
             }
-        } else if c == '"' {
-            return Some(out);
-        } else {
-            out.push(c);
+            _ => {
+                i += 1;
+            }
         }
     }
     None
@@ -261,8 +339,9 @@ pub fn check_for_updates_blocking(
             detail: "Configured update feed URL must use HTTPS.".to_string(),
         };
     }
+    let allow_loopback = is_loopback_feed_url(url);
     match fetch_url_via_winhttp(url) {
-        Ok(body) => parse_update_manifest(&body, current_version),
+        Ok(body) => parse_update_manifest_for_feed(&body, current_version, allow_loopback),
         Err(detail) => UpdateCheckOutcome::OfflineOrNetworkError { detail },
     }
 }
@@ -396,6 +475,14 @@ fn fetch_url_via_winhttp(url: &str) -> Result<String, String> {
             &mut status_len,
             ptr::null_mut(),
         );
+        if status == 403 || status == 429 {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err(format!(
+                "GitHub API rate limit exceeded (HTTP {status}). Please try again later."
+            ));
+        }
         if status != 200 {
             WinHttpCloseHandle(req);
             WinHttpCloseHandle(connect);
@@ -409,7 +496,7 @@ fn fetch_url_via_winhttp(url: &str) -> Result<String, String> {
             if WinHttpReadData(req, buf.as_mut_ptr().cast(), buf.len() as u32, &mut read) == 0 {
                 break;
             }
-            if read == 0 || bytes.len() + (read as usize) > 65536 {
+            if read == 0 || bytes.len() + (read as usize) > 262_144 {
                 break;
             }
             bytes.extend_from_slice(&buf[..read as usize]);
@@ -446,7 +533,10 @@ mod tests {
 
     #[test]
     fn test_unconfigured_feed_and_local_http_outcomes() {
-        assert_eq!(DEFAULT_UPDATE_FEED_URL, None);
+        assert_eq!(
+            DEFAULT_UPDATE_FEED_URL,
+            Some("https://api.github.com/repos/luqisdev/KitBrowser/releases/latest")
+        );
         assert_eq!(
             check_for_updates_blocking(None, "1.0.0-prerelease.2"),
             UpdateCheckOutcome::NotConfigured
@@ -456,9 +546,9 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
             for body in [
-                r#"{"version":"1.0.0-rc3","url":"https://kitbw.example/rc3"}"#,
-                r#"{"version":"1.0.0-rc4","url":"https://kitbw.example/rc4","notes":"RC4"}"#,
-                r#"{"version":"1.0.0","url":"https://kitbw.example/1.0.0","notes":"Stable"}"#,
+                r#"{"version":"1.0.0-rc3","url":"https://github.com/luqisdev/KitBrowser/releases/tag/v1.0.0-rc3"}"#,
+                r#"{"version":"1.0.0-rc4","url":"https://github.com/luqisdev/KitBrowser/releases/tag/v1.0.0-rc4","notes":"RC4"}"#,
+                r#"{"version":"1.0.0","url":"https://github.com/luqisdev/KitBrowser/releases/tag/v1.0.0","notes":"Stable"}"#,
                 "<html>not json</html>",
             ] {
                 if let Ok((mut stream, _)) = listener.accept() {
@@ -497,5 +587,73 @@ mod tests {
             check_for_updates_blocking(Some(&base), "1.0.0-prerelease.2"),
             UpdateCheckOutcome::OfflineOrNetworkError { .. }
         ));
+    }
+
+    #[test]
+    fn test_github_release_payload_prefers_html_url_and_handles_rate_limit() {
+        let github_payload = r#"{
+          "url": "https://api.github.com/repos/luqisdev/KitBrowser/releases/12345",
+          "assets": [
+            {
+              "url": "https://api.github.com/repos/luqisdev/KitBrowser/releases/assets/99",
+              "html_url": "https://github.com/luqisdev/KitBrowser/releases/download/v1.0.1/asset.zip"
+            }
+          ],
+          "html_url": "https://github.com/luqisdev/KitBrowser/releases/tag/v1.0.1",
+          "tag_name": "v1.0.1",
+          "body": "Bug fixes and updater support."
+        }"#;
+        let parsed = parse_update_manifest(github_payload, "1.0.0");
+        assert_eq!(
+            parsed,
+            UpdateCheckOutcome::UpdateAvailable {
+                latest_version: "v1.0.1".to_string(),
+                download_url: "https://github.com/luqisdev/KitBrowser/releases/tag/v1.0.1"
+                    .to_string(),
+                notes: "Bug fixes and updater support.".to_string(),
+            }
+        );
+
+        let disallowed = r#"{"tag_name":"v1.0.1","html_url":"https://evil.example/releases/v1.0.1","body":"Bad"}"#;
+        assert!(matches!(
+            parse_update_manifest(disallowed, "1.0.0"),
+            UpdateCheckOutcome::InvalidResponse { .. }
+        ));
+
+        let loopback_payload = r#"{"tag_name":"v1.0.1","html_url":"http://127.0.0.1:8080/release-page","body":"Local"}"#;
+        assert!(matches!(
+            parse_update_manifest(loopback_payload, "1.0.0"),
+            UpdateCheckOutcome::InvalidResponse { .. }
+        ));
+        assert!(matches!(
+            parse_update_manifest_for_feed(loopback_payload, "1.0.0", true),
+            UpdateCheckOutcome::UpdateAvailable { download_url, .. } if download_url == "http://127.0.0.1:8080/release-page"
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind rate limit mock");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for code in [403u16, 429u16] {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let _ = stream.read(&mut req_buf);
+                    let body = r#"{"message":"API rate limit exceeded"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 {code} Rate Limit\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}/releases/latest");
+        for _ in 0..2 {
+            assert!(matches!(
+                check_for_updates_blocking(Some(&base), "1.0.0"),
+                UpdateCheckOutcome::OfflineOrNetworkError { detail } if detail.contains("rate limit")
+            ));
+        }
+        handle.join().unwrap();
     }
 }
