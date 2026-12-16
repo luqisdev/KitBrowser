@@ -259,6 +259,7 @@ enum HitTarget {
     None,
     Tab(TabId),
     TabClose(TabId),
+    TabGroupChip(crate::tabs::TabGroupId),
     TabOverflowPrevButton,
     TabOverflowNextButton,
     NewTabButton,
@@ -276,6 +277,8 @@ enum HitTarget {
     FindNextButton,
     FindCloseButton,
     BookmarkStarButton,
+    AddressSiteInfoButton,
+    ToolbarDownloadBadge,
     BrowserMenuToggleButton,
     BrowserMenuItem(usize),
     BrowserMenuBackdrop,
@@ -314,6 +317,7 @@ enum HitTarget {
     DownloadsLifecycleKeepButton,
     DownloadsLifecycleCancelAndProceedButton,
     DownloadRowCancel(u64),
+    DownloadRowOpenFile(usize),
     DownloadRowShowInFolder(usize),
     DownloadRowRemove(usize),
     SettingsPanelRestoreDefaultsButton,
@@ -337,6 +341,7 @@ enum HitTarget {
     SettingsPrivacyClearCurrentSiteButton,
     SettingsPrivacyRevokePerm(usize),
     SettingsPrivacyResetPermsButton,
+    SettingsPrivacyBlockerToggle,
     SettingsDefaultBrowserButton,
     SettingsCheckUpdatesButton,
     SettingsOpenUpdateUrlButton,
@@ -368,6 +373,7 @@ struct DownloadRowRects {
     store_index: usize,
     download_id: u64,
     row_rect: RECT,
+    open_btn_rect: RECT,
     primary_btn_rect: RECT,
     remove_btn_rect: RECT,
 }
@@ -427,6 +433,7 @@ struct LayoutMetrics {
     settings_panel_rect: RECT,
     content_rect: RECT,
     tab_rects: Vec<VisibleTabRects>,
+    tab_group_chips: Vec<(crate::tabs::TabGroupId, RECT)>,
     tab_strip_overflowing: bool,
     tab_visible_capacity: usize,
     tab_overflow_prev_btn_rect: RECT,
@@ -437,8 +444,10 @@ struct LayoutMetrics {
     forward_btn_rect: RECT,
     reload_btn_rect: RECT,
     address_pill_rect: RECT,
+    address_site_info_rect: RECT,
     address_edit_rect: RECT,
     star_btn_rect: RECT,
+    toolbar_dl_badge_rect: RECT,
     browser_menu_btn_rect: RECT,
     bm_editor_title_pill_rect: RECT,
     bm_editor_title_edit_rect: RECT,
@@ -485,6 +494,7 @@ struct LayoutMetrics {
     st_priv_clear_btn_rect: RECT,
     st_priv_clear_site_btn_rect: RECT,
     st_priv_reset_perms_btn_rect: RECT,
+    st_priv_blocker_btn_rect: RECT,
     st_priv_perm_revoke_rects: Vec<(usize, RECT)>,
     st_about_default_browser_rect: RECT,
     st_about_check_updates_rect: RECT,
@@ -776,6 +786,13 @@ pub struct BrowserApp {
     tall_bench_stage: u8,
     history_verify_step: usize,
     pending_session_offer: Option<SessionSnapshot>,
+    session_offer_is_crash_recovery: bool,
+    download_unread_completed: usize,
+    site_info_open: bool,
+    site_info_hwnd: HWND,
+    site_info_hover: Option<usize>,
+    site_info_class_registered: bool,
+    blocked_requests_count: usize,
     session_dirty: bool,
     session_verify_step: usize,
     phase8_verify_step: usize,
@@ -990,17 +1007,8 @@ impl BrowserApp {
         let input_brush =
             unsafe { CreateSolidBrush(palette_for_theme(effective_settings.theme).bg_input) };
 
-        let pending_session_offer = if is_private
-            || !effective_settings.offer_restore_tabs_at_startup
-        {
-            let session_exists =
-                crate::session::session_file_path(&profile_guard.user_data_folder).is_file();
-            telemetry.log_event(
-                "session_startup_status",
-                &format!(
-                    "\"status\":\"restore_offer_hidden_by_preference\",\"session_file_preserved_on_disk\":{session_exists}"
-                ),
-            );
+        let mut session_offer_is_crash_recovery = false;
+        let pending_session_offer = if is_private {
             None
         } else {
             match load_session(&profile_guard.user_data_folder) {
@@ -1016,15 +1024,39 @@ impl BrowserApp {
                     snapshot,
                     skipped_invalid_tabs,
                 } => {
-                    telemetry.log_event(
-                        "session_startup_status",
-                        &format!(
-                            "\"status\":\"restorable_session_found\",\"saved_tabs\":{},\"saved_active_index\":{},\"skipped_invalid_tabs\":{skipped_invalid_tabs}",
-                            snapshot.tabs.len(),
-                            snapshot.active_index
-                        ),
-                    );
-                    Some(snapshot)
+                    if !snapshot.clean_exit {
+                        session_offer_is_crash_recovery = true;
+                        telemetry.log_event(
+                            "session_startup_status",
+                            &format!(
+                                "\"status\":\"crash_recovery_session_found\",\"saved_tabs\":{},\"saved_active_index\":{},\"skipped_invalid_tabs\":{skipped_invalid_tabs}",
+                                snapshot.tabs.len(),
+                                snapshot.active_index
+                            ),
+                        );
+                        Some(snapshot)
+                    } else if !effective_settings.offer_restore_tabs_at_startup {
+                        let session_exists =
+                            crate::session::session_file_path(&profile_guard.user_data_folder)
+                                .is_file();
+                        telemetry.log_event(
+                            "session_startup_status",
+                            &format!(
+                                "\"status\":\"restore_offer_hidden_by_preference\",\"session_file_preserved_on_disk\":{session_exists}"
+                            ),
+                        );
+                        None
+                    } else {
+                        telemetry.log_event(
+                            "session_startup_status",
+                            &format!(
+                                "\"status\":\"restorable_session_found\",\"saved_tabs\":{},\"saved_active_index\":{},\"skipped_invalid_tabs\":{skipped_invalid_tabs}",
+                                snapshot.tabs.len(),
+                                snapshot.active_index
+                            ),
+                        );
+                        Some(snapshot)
+                    }
                 }
                 SessionLoadOutcome::InvalidOrIncompatible { reason } => {
                     telemetry.log_event(
@@ -1200,6 +1232,13 @@ impl BrowserApp {
             tall_bench_stage: 0,
             history_verify_step: 0,
             pending_session_offer,
+            session_offer_is_crash_recovery,
+            download_unread_completed: 0,
+            site_info_open: false,
+            site_info_hwnd: HWND::default(),
+            site_info_hover: None,
+            site_info_class_registered: false,
+            blocked_requests_count: 0,
             session_dirty: false,
             session_verify_step: 0,
             phase8_verify_step: 0,
@@ -1223,6 +1262,12 @@ impl BrowserApp {
                 &app_box._profile_guard.user_data_folder,
                 !app_box.is_private,
             );
+        {
+            let eff = app_box.settings.effective();
+            app_box
+                .webview_host
+                .configure_blocker(eff.blocker_enabled, &eff.blocker_exceptions);
+        }
 
         let (init_win_w, init_win_h) = app_box
             .bench_opts
@@ -2143,24 +2188,69 @@ impl BrowserApp {
             self.layout.find_close_btn_rect = RECT::default();
         }
 
-        // Compute modern tab strip geometry with readable tab widths, stable TabIds, and overflow controls
+        // Compute modern tab strip geometry with readable tab widths, group chips, stable TabIds, and overflow controls
         let pad_x = self.layout.scale(8);
         let tab_top = self.layout.scale(5);
         let tab_bottom = tab_h;
         let new_btn_size = self.layout.scale(28);
         let nb_top = tab_top + ((tab_bottom - tab_top) - new_btn_size) / 2;
         let tab_gap = self.layout.scale(4);
-        let total_tabs = self.tabs.tabs().len().max(1);
+        let active_idx = self.tabs.active_index();
+
+        // Collect visible tabs (skip non-active tabs inside collapsed groups without waking parked tabs)
+        let visible_tab_indices: Vec<usize> = self
+            .tabs
+            .tabs()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tab)| {
+                if idx != active_idx
+                    && let Some(gid) = tab.group_id
+                    && self.tabs.group_by_id(gid).is_some_and(|g| g.collapsed)
+                {
+                    None
+                } else {
+                    Some(idx)
+                }
+            })
+            .collect();
+
+        // Map each group to its first tab index in tab-strip order so its chip anchors there
+        let mut group_chips_needed: Vec<(crate::tabs::TabGroupId, usize, i32)> = Vec::new();
+        for (idx, tab) in self.tabs.tabs().iter().enumerate() {
+            if let Some(gid) = tab.group_id
+                && !group_chips_needed.iter().any(|(g, _, _)| *g == gid)
+                && let Some(g) = self.tabs.group_by_id(gid)
+            {
+                let char_cnt = g.title.chars().count().min(12) as i32;
+                let cw = if char_cnt == 0 {
+                    self.layout.scale(26)
+                } else {
+                    (self.layout.scale(20) + char_cnt * self.layout.scale(7))
+                        .clamp(self.layout.scale(34), self.layout.scale(108))
+                };
+                group_chips_needed.push((gid, idx, cw));
+            }
+        }
+        let total_chip_w: i32 = group_chips_needed
+            .iter()
+            .map(|(_, _, cw)| *cw + tab_gap)
+            .sum();
+
+        let total_tabs = visible_tab_indices.len().max(1);
         let max_tab_w = self.layout.scale(208);
         let pref_min_tab_w = self.layout.scale(116);
         let non_overflow_avail =
             (width - pad_x * 2 - new_btn_size - self.layout.scale(6)).max(self.layout.scale(64));
+        let non_overflow_tabs_avail =
+            (non_overflow_avail - total_chip_w).max(self.layout.scale(64));
 
-        let fits_without_overflow = total_tabs == 1
+        let fits_without_overflow = (total_tabs == 1 && total_chip_w == 0)
             || (total_tabs as i32) * pref_min_tab_w + ((total_tabs as i32 - 1) * tab_gap)
-                <= non_overflow_avail;
+                <= non_overflow_tabs_avail;
 
         self.layout.tab_rects.clear();
+        self.layout.tab_group_chips.clear();
         let close_size = self.layout.scale(18);
 
         if fits_without_overflow {
@@ -2172,16 +2262,33 @@ impl BrowserApp {
             self.layout.tab_overflow_badge_rect = RECT::default();
 
             let count_i32 = total_tabs as i32;
-            let raw_tab_w = (non_overflow_avail - tab_gap * (count_i32 - 1)) / count_i32;
-            let tab_w = raw_tab_w.clamp(self.layout.scale(60), max_tab_w.min(non_overflow_avail));
+            let raw_tab_w = (non_overflow_tabs_avail - tab_gap * (count_i32 - 1)) / count_i32;
+            let tab_w = raw_tab_w.clamp(
+                self.layout.scale(60),
+                max_tab_w.min(non_overflow_tabs_avail),
+            );
 
             let mut cursor_x = pad_x;
-            for (idx, tab) in self
-                .tabs
-                .search_tabs("")
-                .into_iter()
-                .filter_map(|(i, _)| self.tabs.tabs().get(i).map(|t| (i, t)))
-            {
+            for (idx, tab) in self.tabs.tabs().iter().enumerate() {
+                if let Some(&(_, _, cw)) = group_chips_needed
+                    .iter()
+                    .find(|(_, first_idx, _)| *first_idx == idx)
+                {
+                    let gid = tab.group_id.expect("group chip must have group_id");
+                    let chip_h = self.layout.scale(22);
+                    let chip_top = tab_top + ((tab_bottom - tab_top) - chip_h) / 2;
+                    let chip_rc = RECT {
+                        left: cursor_x,
+                        top: chip_top,
+                        right: cursor_x + cw,
+                        bottom: chip_top + chip_h,
+                    };
+                    self.layout.tab_group_chips.push((gid, chip_rc));
+                    cursor_x += cw + tab_gap;
+                }
+                if !visible_tab_indices.contains(&idx) {
+                    continue;
+                }
                 let anim_w = self.animated_tab_w(tab.id, tab_w);
                 let anim_x = self.animated_tab_x(tab.id, cursor_x);
                 let t_rect = RECT {
@@ -2275,14 +2382,31 @@ impl BrowserApp {
 
             let scroll_shift = self.animated_tab_scroll_shift_px(tab_w + tab_gap);
             let mut cursor_x = pad_x + scroll_shift;
-            for (idx, tab) in self
-                .tabs
-                .tabs()
+            for &idx in visible_tab_indices
                 .iter()
-                .enumerate()
                 .skip(self.tab_strip_scroll_offset)
                 .take(vis_cap)
             {
+                let Some(tab) = self.tabs.tabs().get(idx) else {
+                    continue;
+                };
+                if let Some(&(_, _, cw)) = group_chips_needed
+                    .iter()
+                    .find(|(_, first_idx, _)| *first_idx == idx)
+                    && cursor_x + cw < tabs_right_limit
+                {
+                    let gid = tab.group_id.expect("group chip must have group_id");
+                    let chip_h = self.layout.scale(22);
+                    let chip_top = tab_top + ((tab_bottom - tab_top) - chip_h) / 2;
+                    let chip_rc = RECT {
+                        left: cursor_x.max(pad_x),
+                        top: chip_top,
+                        right: (cursor_x + cw).min(tabs_right_limit),
+                        bottom: chip_top + chip_h,
+                    };
+                    self.layout.tab_group_chips.push((gid, chip_rc));
+                    cursor_x += cw + tab_gap;
+                }
                 let anim_w = self.animated_tab_w(tab.id, tab_w);
                 let clamped_left = cursor_x.max(pad_x);
                 let clamped_right = (cursor_x + anim_w).min(tabs_right_limit);
@@ -2367,8 +2491,29 @@ impl BrowserApp {
             bottom: btn_y + btn_size,
         };
 
-        let pill_right = (self.layout.browser_menu_btn_rect.left - self.layout.scale(10))
-            .max(nav_x + self.layout.scale(76));
+        let dl_badge_w = if self.download_unread_completed > 0 {
+            self.layout.scale(48)
+        } else {
+            0
+        };
+        if dl_badge_w > 0 {
+            let badge_right = self.layout.browser_menu_btn_rect.left - self.layout.scale(6);
+            self.layout.toolbar_dl_badge_rect = RECT {
+                left: (badge_right - dl_badge_w).max(nav_x + self.layout.scale(84)),
+                top: btn_y,
+                right: badge_right,
+                bottom: btn_y + btn_size,
+            };
+        } else {
+            self.layout.toolbar_dl_badge_rect = RECT::default();
+        }
+        let pill_anchor_left = if dl_badge_w > 0 {
+            self.layout.toolbar_dl_badge_rect.left
+        } else {
+            self.layout.browser_menu_btn_rect.left
+        };
+        let pill_right =
+            (pill_anchor_left - self.layout.scale(10)).max(nav_x + self.layout.scale(76));
         self.layout.address_pill_rect = RECT {
             left: nav_x,
             top: pill_y,
@@ -2378,6 +2523,14 @@ impl BrowserApp {
 
         let pill_w =
             (self.layout.address_pill_rect.right - self.layout.address_pill_rect.left).max(60);
+        let lead_sz = self.layout.scale(26).min((pill_w / 4).max(20));
+        let lead_y = pill_y + (pill_h - lead_sz) / 2;
+        self.layout.address_site_info_rect = RECT {
+            left: self.layout.address_pill_rect.left + self.layout.scale(6),
+            top: lead_y,
+            right: self.layout.address_pill_rect.left + self.layout.scale(6) + lead_sz,
+            bottom: lead_y + lead_sz,
+        };
         let star_size = self.layout.scale(26).min((pill_w / 3).max(18));
         let star_y = pill_y + (pill_h - star_size) / 2;
         let star_right = self.layout.address_pill_rect.right - self.layout.scale(6);
@@ -2978,10 +3131,25 @@ impl BrowserApp {
                     right: pri_r,
                     bottom: act_y + act_h,
                 };
+                let open_btn_rect = if entry.status == DownloadStatus::Completed
+                    && entry.completed_file_exists_on_disk()
+                {
+                    let open_w = self.layout.scale(52);
+                    let open_r = primary_btn_rect.left - self.layout.scale(4);
+                    RECT {
+                        left: open_r - open_w,
+                        top: act_y,
+                        right: open_r,
+                        bottom: act_y + act_h,
+                    }
+                } else {
+                    RECT::default()
+                };
                 self.layout.dl_panel_rows.push(DownloadRowRects {
                     store_index: store_idx,
                     download_id: entry.download_id,
                     row_rect: r_rect,
+                    open_btn_rect,
                     primary_btn_rect,
                     remove_btn_rect,
                 });
@@ -3131,7 +3299,7 @@ impl BrowserApp {
                 } else {
                     (false, false, false, false)
                 };
-            let list_top = mp.top + hdr_h + self.layout.scale(32);
+            let list_top = mp.top + hdr_h + self.layout.scale(34);
             let list_bottom = mp.bottom;
             let row_h = if narrow {
                 self.layout.scale(96)
@@ -3148,7 +3316,7 @@ impl BrowserApp {
 
             let mut total_h = 0;
             if show_appearance {
-                total_h += sec_h + theme_row_h + row_h + row_gap;
+                total_h += sec_h + theme_row_h + row_gap + row_h + row_gap;
             }
             if show_startup {
                 total_h += sec_h + row_h + row_gap;
@@ -3158,6 +3326,16 @@ impl BrowserApp {
             }
             if show_download {
                 total_h += sec_h + row_h + row_gap;
+            }
+            if !searching && self.settings_selected_category == 4 {
+                let perms_cnt = self
+                    .webview_host
+                    .permissions_handle()
+                    .borrow()
+                    .entries()
+                    .len()
+                    .min(6) as i32;
+                total_h += self.layout.scale(230) + perms_cnt.max(1) * self.layout.scale(34);
             }
             if !searching && self.settings_selected_category == 6 {
                 // 3 group headers + 18 compact shortcut rows
@@ -3206,7 +3384,7 @@ impl BrowserApp {
                     right: grp_r,
                     bottom: swatch_y + swatch_h,
                 };
-                cur_y += theme_row_h;
+                cur_y += theme_row_h + row_gap;
 
                 self.layout.st_row_anim_rect = RECT {
                     left: mp.left,
@@ -3273,6 +3451,7 @@ impl BrowserApp {
                     right: mp.right - self.layout.scale(4),
                     bottom: tog_y + ctl_h,
                 };
+                cur_y += row_h + row_gap;
             } else {
                 self.layout.st_row_offer_restore_rect = RECT::default();
                 self.layout.st_offer_restore_toggle_btn_rect = RECT::default();
@@ -3372,7 +3551,7 @@ impl BrowserApp {
             self.layout.st_priv_perm_revoke_rects.clear();
             if show_privacy && self.settings_selected_category == 4 {
                 let b_h = self.layout.scale(30);
-                let b_y = list_top + self.layout.scale(34);
+                let b_y = list_top - scroll + self.layout.scale(34);
                 let chk_w = self.layout.scale(128).min((mp_w - 24) / 3);
                 self.layout.st_priv_chk_history_rect = RECT {
                     left: mp.left + 12,
@@ -3405,7 +3584,16 @@ impl BrowserApp {
                     right: self.layout.st_priv_clear_btn_rect.right + 10 + self.layout.scale(148),
                     bottom: act_y + b_h,
                 };
-                let perms_y = act_y + b_h + self.layout.scale(36);
+                let blk_y = act_y + b_h + self.layout.scale(18);
+                let sw_w = self.layout.scale(44);
+                let sw_h = self.layout.scale(24);
+                self.layout.st_priv_blocker_btn_rect = RECT {
+                    left: mp.right - sw_w - 8,
+                    top: blk_y + self.layout.scale(4),
+                    right: mp.right - 8,
+                    bottom: blk_y + self.layout.scale(4) + sw_h,
+                };
+                let perms_y = blk_y + self.layout.scale(84);
                 self.layout.st_priv_reset_perms_btn_rect = RECT {
                     left: mp.right - self.layout.scale(116),
                     top: perms_y - self.layout.scale(28),
@@ -3436,6 +3624,7 @@ impl BrowserApp {
                 self.layout.st_priv_chk_cache_rect = RECT::default();
                 self.layout.st_priv_clear_btn_rect = RECT::default();
                 self.layout.st_priv_clear_site_btn_rect = RECT::default();
+                self.layout.st_priv_blocker_btn_rect = RECT::default();
                 self.layout.st_priv_reset_perms_btn_rect = RECT::default();
             }
             if show_about && self.settings_selected_category == 5 {
@@ -3639,13 +3828,13 @@ impl BrowserApp {
             bottom: s_btn_top + s_btn_h,
         };
 
-        // Open Page button inside the lazy parked-tab standby card
+        // Open page button inside the lazy restored-tab standby card
         let open_btn_w = self
             .layout
-            .scale(210)
+            .scale(180)
             .min((card_w - self.layout.scale(32)).max(120));
         let open_btn_h = self.layout.scale(36);
-        let open_btn_top = self.layout.nt_card_rect.bottom - self.layout.scale(58);
+        let open_btn_top = self.layout.nt_card_rect.bottom - self.layout.scale(78);
         self.layout.parked_open_btn_rect = RECT {
             left: center_x - open_btn_w / 2,
             top: open_btn_top,
@@ -3789,6 +3978,11 @@ impl BrowserApp {
         self.suppress_edit_change = true;
         let is_blank = self.tabs.active_tab().is_blank_screen();
         let is_settings = self.tabs.active_tab().is_settings_tab();
+        self.webview_host
+            .set_active_page_url(self.tabs.active_tab().target_url().map(str::to_string));
+        if self.site_info_open {
+            self.sync_site_info_popup();
+        }
         let addr_text = self.tabs.active_tab().display_url().to_string();
         let search_text = self.tabs.active_tab().search_draft.clone();
         let tab_title = self.tabs.active_tab().title.clone();
@@ -4210,6 +4404,7 @@ impl BrowserApp {
         let Some(snapshot) = self.pending_session_offer.take() else {
             return false;
         };
+        self.session_offer_is_crash_recovery = false;
         if snapshot.tabs.is_empty() {
             return false;
         }
@@ -4227,9 +4422,22 @@ impl BrowserApp {
                 )
             })
             .collect();
+        let tab_group_ids: Vec<Option<crate::tabs::TabGroupId>> =
+            snapshot.tabs.iter().map(|t| t.group_id).collect();
+        let restored_groups: Vec<crate::tabs::TabGroup> = snapshot
+            .groups
+            .iter()
+            .map(|g| crate::tabs::TabGroup {
+                id: g.id,
+                title: g.title.clone(),
+                color: g.color,
+                collapsed: g.collapsed,
+            })
+            .collect();
         let restored_count = entries.len();
         let active_idx = snapshot.active_index;
         self.tabs.restore_parked_session_tabs(&entries, active_idx);
+        self.tabs.restore_groups(&restored_groups, &tab_group_ids);
         self.ensure_active_tab_visible_in_strip();
         self.sync_controls_with_active_tab(false);
         self.schedule_session_save();
@@ -4248,6 +4456,7 @@ impl BrowserApp {
     /// Dismisses the startup session restoration offer and deletes the saved session file on disk.
     pub fn dismiss_offered_session(&mut self) -> bool {
         let had_offer = self.pending_session_offer.take().is_some();
+        self.session_offer_is_crash_recovery = false;
         let _ = remove_saved_session(&self._profile_guard.user_data_folder);
         self.telemetry.log_event(
             "session_dismissed_and_cleared",
@@ -4889,16 +5098,15 @@ impl BrowserApp {
     pub fn toggle_bookmarks_bar(&mut self) {
         let mut next = self.settings.effective();
         next.show_bookmarks_bar = !next.show_bookmarks_bar;
+        let visible = next.show_bookmarks_bar;
         if let Err(err) = self
             .settings
             .apply_and_save(&self._profile_guard.user_data_folder, next)
         {
             self.bookmark_status_message = Some((err, true));
         } else {
-            self.telemetry.log_event(
-                "bookmarks_bar_toggled",
-                &format!("\"visible\":{}", next.show_bookmarks_bar),
-            );
+            self.telemetry
+                .log_event("bookmarks_bar_toggled", &format!("\"visible\":{visible}"));
         }
         self.recompute_layout();
     }
@@ -6025,6 +6233,7 @@ impl BrowserApp {
             self.settings_panel_open = false;
         }
         self.downloads_panel_open = true;
+        self.download_unread_completed = 0;
         let len = self.downloads.len();
         if self.downloads_selected_row >= len {
             self.downloads_selected_row = 0;
@@ -8079,6 +8288,13 @@ impl BrowserApp {
             .update_state(download_id, status, bytes_received, total_bytes, reason_str);
 
         if !status.is_active() {
+            if status == DownloadStatus::Completed && !self.downloads_panel_open {
+                self.download_unread_completed = self.download_unread_completed.saturating_add(1);
+                self.recompute_layout();
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), Some(&self.layout.nav_bar_rect), false);
+                }
+            }
             let _ = self.detach_and_cleanup_live_download(download_id);
             self.schedule_downloads_save();
             self.flush_downloads_save_now("download_state_terminal");
@@ -8215,6 +8431,66 @@ impl BrowserApp {
         } else {
             false
         }
+    }
+
+    pub fn open_download_file_at_index(&mut self, store_index: usize) -> bool {
+        self.ensure_downloads_loaded();
+        let Some(entry) = self.downloads.entries().get(store_index).cloned() else {
+            return false;
+        };
+        if entry.status != DownloadStatus::Completed {
+            return false;
+        }
+        let path = std::path::Path::new(&entry.target_path);
+        if !path.is_file() {
+            self.downloads_status_message = Some((
+                format!("File '{}' was moved or deleted.", entry.file_name),
+                true,
+            ));
+            self.recompute_layout();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+            return false;
+        }
+        let dry_run = self.bench_opts.verify_downloads_spec.is_some();
+        if !dry_run {
+            #[link(name = "shell32")]
+            unsafe extern "system" {
+                fn ShellExecuteW(
+                    hwnd: HWND,
+                    lpOperation: PCWSTR,
+                    lpFile: PCWSTR,
+                    lpParameters: PCWSTR,
+                    lpDirectory: PCWSTR,
+                    nShowCmd: i32,
+                ) -> isize;
+            }
+            let verb = pwstr_from_str("open");
+            let file_w = pwstr_from_str(&entry.target_path);
+            unsafe {
+                let _ = ShellExecuteW(
+                    self.hwnd,
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(file_w.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    1,
+                );
+            }
+        }
+        self.downloads_status_message = Some((format!("Opened '{}'.", entry.file_name), false));
+        self.telemetry.log_event(
+            "download_opened_file",
+            &format!(
+                "\"store_index\":{store_index},\"file_name\":\"{}\",\"dry_run\":{dry_run}",
+                entry.file_name.replace('"', "\\\"")
+            ),
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        true
     }
 
     pub fn show_download_in_folder_at_index(&mut self, store_index: usize) -> bool {
@@ -9794,6 +10070,18 @@ impl BrowserApp {
                         total_bytes,
                     );
                 }
+                WebViewEvent::ResourceBlocked { tab_id, epoch, url } => {
+                    if tab_id == self.tabs.active_tab_id() && epoch == self.tabs.current_epoch() {
+                        self.blocked_requests_count = self.blocked_requests_count.saturating_add(1);
+                        self.telemetry.log_event(
+                            "resource_blocked",
+                            &format!(
+                                "\"tab_id\":{tab_id},\"epoch\":{epoch},\"url\":\"{}\"",
+                                url.replace('"', "\\\"")
+                            ),
+                        );
+                    }
+                }
                 WebViewEvent::DownloadStateChanged {
                     tab_id,
                     epoch,
@@ -10063,6 +10351,11 @@ impl BrowserApp {
     }
 
     fn hit_test(&self, pt: POINT) -> HitTarget {
+        for &(gid, chip_rc) in &self.layout.tab_group_chips {
+            if pt_in_rect(chip_rc, pt) {
+                return HitTarget::TabGroupChip(gid);
+            }
+        }
         for vis in &self.layout.tab_rects {
             if pt_in_rect(vis.close_rect, pt) {
                 return HitTarget::TabClose(vis.tab_id);
@@ -10094,8 +10387,14 @@ impl BrowserApp {
         if pt_in_rect(self.layout.star_btn_rect, pt) {
             return HitTarget::BookmarkStarButton;
         }
+        if self.download_unread_completed > 0 && pt_in_rect(self.layout.toolbar_dl_badge_rect, pt) {
+            return HitTarget::ToolbarDownloadBadge;
+        }
         if pt_in_rect(self.layout.browser_menu_btn_rect, pt) {
             return HitTarget::BrowserMenuToggleButton;
+        }
+        if pt_in_rect(self.layout.address_site_info_rect, pt) {
+            return HitTarget::AddressSiteInfoButton;
         }
         if pt_in_rect(self.layout.address_pill_rect, pt) {
             return HitTarget::AddressPill;
@@ -10237,6 +10536,11 @@ impl BrowserApp {
                 }
             }
             for row in &self.layout.dl_panel_rows {
+                if row.open_btn_rect.right > row.open_btn_rect.left
+                    && pt_in_rect(row.open_btn_rect, pt)
+                {
+                    return HitTarget::DownloadRowOpenFile(row.store_index);
+                }
                 if pt_in_rect(row.primary_btn_rect, pt)
                     && let Some(entry) = self.downloads.entries().get(row.store_index)
                 {
@@ -10267,6 +10571,10 @@ impl BrowserApp {
             }
             if pt_in_rect(self.layout.st_panel_restore_defaults_btn_rect, pt) {
                 return HitTarget::SettingsPanelRestoreDefaultsButton;
+            }
+            let st_list_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(32);
+            if pt.y < st_list_top || pt.y > self.layout.st_main_pane_rect.bottom {
+                return HitTarget::None;
             }
             if pt_in_rect(self.layout.st_engine_ddg_btn_rect, pt) {
                 return HitTarget::SettingsSearchEngineDuckDuckGoButton;
@@ -10316,6 +10624,9 @@ impl BrowserApp {
             }
             if pt_in_rect(self.layout.st_priv_clear_site_btn_rect, pt) {
                 return HitTarget::SettingsPrivacyClearCurrentSiteButton;
+            }
+            if pt_in_rect(self.layout.st_priv_blocker_btn_rect, pt) {
+                return HitTarget::SettingsPrivacyBlockerToggle;
             }
             if pt_in_rect(self.layout.st_priv_reset_perms_btn_rect, pt) {
                 return HitTarget::SettingsPrivacyResetPermsButton;
@@ -10518,6 +10829,10 @@ impl BrowserApp {
             }
             return;
         }
+        if let HitTarget::TabGroupChip(gid) = hit {
+            self.show_tab_group_context_menu(gid, pt);
+            return;
+        }
         let tab_id = match hit {
             HitTarget::Tab(id) | HitTarget::TabClose(id) => id,
             _ => return,
@@ -10588,6 +10903,92 @@ impl BrowserApp {
                 4,
                 PCWSTR(close_others_label.as_ptr()),
             );
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
+                0,
+                PCWSTR::null(),
+            );
+            let tab_group_id = self
+                .tabs
+                .tabs()
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.group_id);
+            let mut move_group_ids: Vec<(usize, crate::tabs::TabGroupId)> = Vec::new();
+            if let Some(gid) = tab_group_id {
+                let rem_grp_label = pwstr_from_str("Remove from group");
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                        | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                    6,
+                    PCWSTR(rem_grp_label.as_ptr()),
+                );
+                let is_collapsed = self.tabs.group_by_id(gid).is_some_and(|g| g.collapsed);
+                let col_label = pwstr_from_str(if is_collapsed {
+                    "Expand group"
+                } else {
+                    "Collapse group"
+                });
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                        | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                    7,
+                    PCWSTR(col_label.as_ptr()),
+                );
+                let cyc_label = pwstr_from_str("Cycle group color");
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                        | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                    8,
+                    PCWSTR(cyc_label.as_ptr()),
+                );
+                let ren_label = pwstr_from_str("Rename group...");
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                        | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                    9,
+                    PCWSTR(ren_label.as_ptr()),
+                );
+                let ung_label = pwstr_from_str("Ungroup (keep tabs open)");
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                        | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                    10,
+                    PCWSTR(ung_label.as_ptr()),
+                );
+            } else {
+                let new_grp_label = pwstr_from_str("New group with tab");
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                        | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                    5,
+                    PCWSTR(new_grp_label.as_ptr()),
+                );
+                for (gi, g) in self.tabs.groups().iter().enumerate() {
+                    let cmd_id = 100 + gi;
+                    let gname = if g.title.is_empty() {
+                        format!("Group {}", g.id)
+                    } else {
+                        g.title.clone()
+                    };
+                    let mv_label = pwstr_from_str(&format!("Move to group: {gname}"));
+                    let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                        hmenu,
+                        windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                            | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                        cmd_id,
+                        PCWSTR(mv_label.as_ptr()),
+                    );
+                    move_group_ids.push((cmd_id, g.id));
+                }
+            }
             let cmd = windows::Win32::UI::WindowsAndMessaging::TrackPopupMenu(
                 hmenu,
                 windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD
@@ -10650,7 +11051,86 @@ impl BrowserApp {
                         }
                     }
                 }
-                _ => {}
+                5 => {
+                    let colors = crate::tabs::TabGroupColor::ALL;
+                    let next_idx = self.tabs.groups().len() + 1;
+                    let color = colors[(next_idx - 1) % colors.len()];
+                    if let Some(gid) =
+                        self.tabs
+                            .create_group_with_tab(tab_id, format!("Group {next_idx}"), color)
+                    {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        self.telemetry.log_event(
+                            "tab_group_created",
+                            &format!("\"group_id\":{gid},\"tab_id\":{tab_id}"),
+                        );
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                6 => {
+                    if self.tabs.move_tab_to_group(tab_id, None) {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                7 => {
+                    if let Some(gid) = tab_group_id
+                        && self.tabs.toggle_group_collapsed(gid).is_some()
+                    {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                8 => {
+                    if let Some(gid) = tab_group_id
+                        && let Some(g) = self.tabs.group_by_id(gid)
+                    {
+                        let next_col = next_tab_group_color(g.color);
+                        if self.tabs.set_group_color(gid, next_col) {
+                            self.schedule_session_save();
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                    }
+                }
+                9 => {
+                    if let Some(gid) = tab_group_id {
+                        let cur = self
+                            .tabs
+                            .group_by_id(gid)
+                            .map(|g| g.title.clone())
+                            .unwrap_or_default();
+                        if let Some(new_name) = prompt_group_name_dialog(self.hwnd, &cur)
+                            && self.tabs.rename_group(gid, new_name)
+                        {
+                            self.schedule_session_save();
+                            self.recompute_layout();
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                    }
+                }
+                10 => {
+                    if let Some(gid) = tab_group_id
+                        && self.tabs.remove_group(gid)
+                    {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                other => {
+                    let id_usize = other as usize;
+                    if let Some(&(_, target_gid)) =
+                        move_group_ids.iter().find(|&&(cid, _)| cid == id_usize)
+                        && self.tabs.move_tab_to_group(tab_id, Some(target_gid))
+                    {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
             }
         }
     }
@@ -10679,6 +11159,15 @@ impl BrowserApp {
                 self.close_browser_menu();
             }
             match released_on {
+                HitTarget::TabGroupChip(gid) => {
+                    if self.tabs.toggle_group_collapsed(gid).is_some() {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        unsafe {
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                    }
+                }
                 HitTarget::Tab(tab_id) => {
                     self.tab_strip_focused_id = None;
                     self.switch_to_tab_id(tab_id);
@@ -10694,6 +11183,9 @@ impl BrowserApp {
                 HitTarget::BackButton if self.can_go_back => self.go_back(),
                 HitTarget::ForwardButton if self.can_go_forward => self.go_forward(),
                 HitTarget::ReloadButton => self.reload_active_tab(),
+                HitTarget::AddressSiteInfoButton => {
+                    self.toggle_site_info_popup();
+                }
                 HitTarget::AddressPill => unsafe {
                     let _ = SetFocus(Some(self.address_edit));
                 },
@@ -10726,6 +11218,9 @@ impl BrowserApp {
                 }
                 HitTarget::BookmarkStarButton => {
                     self.open_bookmark_editor_for_active_page();
+                }
+                HitTarget::ToolbarDownloadBadge => {
+                    self.open_downloads_panel();
                 }
                 HitTarget::BrowserMenuToggleButton => {
                     self.toggle_browser_menu();
@@ -10854,6 +11349,9 @@ impl BrowserApp {
                 HitTarget::DownloadRowCancel(dl_id) => {
                     self.cancel_download_by_id(dl_id);
                 }
+                HitTarget::DownloadRowOpenFile(store_idx) => {
+                    self.open_download_file_at_index(store_idx);
+                }
                 HitTarget::DownloadRowShowInFolder(store_idx) => {
                     self.show_download_in_folder_at_index(store_idx);
                 }
@@ -10941,6 +11439,10 @@ impl BrowserApp {
                 HitTarget::SettingsPrivacyClearCurrentSiteButton => {
                     self.clear_confirm_armed = false;
                     self.perform_clear_current_site_data();
+                }
+                HitTarget::SettingsPrivacyBlockerToggle => {
+                    let cur = self.settings.effective().blocker_enabled;
+                    self.set_blocker_enabled_preference(!cur);
                 }
                 HitTarget::SettingsPrivacyRevokePerm(idx) => {
                     let _ = self
@@ -11052,7 +11554,7 @@ impl BrowserApp {
             HitTarget::DownloadsPanelClearFinishedButton => {
                 self.downloads.len() > self.downloads.active_count()
             }
-            HitTarget::DownloadRowShowInFolder(idx) => self
+            HitTarget::DownloadRowOpenFile(idx) | HitTarget::DownloadRowShowInFolder(idx) => self
                 .downloads
                 .entries()
                 .get(idx)
@@ -15448,11 +15950,14 @@ impl BrowserApp {
                         scroll_y: 0.0,
                         safe_to_restore: true,
                         is_pinned: false,
+                        group_id: None,
                     });
                 }
                 self.pending_session_offer = Some(SessionSnapshot {
                     version: crate::session::SESSION_FORMAT_VERSION,
                     active_index: 19,
+                    clean_exit: true,
+                    groups: Vec::new(),
                     tabs: saved_tabs,
                 });
                 self.recompute_layout();
@@ -15586,6 +16091,7 @@ impl BrowserApp {
                         self.history_panel_open = false;
 
                         self.downloads_panel_open = true;
+                        self.download_unread_completed = 0;
                         self.recompute_layout();
                         if !self.verify_layout_non_overlapping_and_in_bounds() {
                             multi_dpi_narrow_and_wide_ok = false;
@@ -15815,6 +16321,9 @@ impl BrowserApp {
         // Any active downloads still in flight when the window is closing are interrupted by controller/environment teardown
         self.mark_active_downloads_interrupted_on_controller_teardown("USER_SHUTDOWN");
         self.flush_session_save_now("window_closing");
+        if !self.is_private {
+            crate::session::mark_session_clean_exit(&self._profile_guard.user_data_folder);
+        }
         self.flush_browsing_history_save_now("window_closing");
         self.flush_downloads_save_now("window_closing");
         self.webview_host.close_active_controller(true);
@@ -16212,6 +16721,56 @@ impl BrowserApp {
             }
         }
 
+        for &(gid, chip_rc) in &self.layout.tab_group_chips {
+            let Some(group) = self.tabs.group_by_id(gid) else {
+                continue;
+            };
+            let g_col = group_color_ref(group.color);
+            let hovered = self.hover_target == HitTarget::TabGroupChip(gid);
+            let bg = lerp_color(pal.bg_tab_strip, g_col, if hovered { 0.34 } else { 0.22 });
+            draw_round_box(hdc, chip_rc, self.layout.scale(7), bg, g_col);
+            let dot_sz = self.layout.scale(6).max(5);
+            let dot_y = chip_rc.top + ((chip_rc.bottom - chip_rc.top) - dot_sz) / 2;
+            let dot_rc = RECT {
+                left: chip_rc.left + self.layout.scale(6),
+                top: dot_y,
+                right: chip_rc.left + self.layout.scale(6) + dot_sz,
+                bottom: dot_y + dot_sz,
+            };
+            draw_round_box(hdc, dot_rc, dot_sz / 2, g_col, g_col);
+            let mut lbl_rc = RECT {
+                left: dot_rc.right + self.layout.scale(4),
+                top: chip_rc.top,
+                right: chip_rc.right - self.layout.scale(5),
+                bottom: chip_rc.bottom,
+            };
+            let label = if group.collapsed {
+                let cnt = self
+                    .tabs
+                    .tabs()
+                    .iter()
+                    .filter(|t| t.group_id == Some(gid))
+                    .count();
+                if group.title.is_empty() {
+                    format!("▸ {cnt}")
+                } else {
+                    format!("▸ {} ({cnt})", group.title)
+                }
+            } else if group.title.is_empty() {
+                "Group".to_string()
+            } else {
+                group.title.clone()
+            };
+            draw_text_line(
+                hdc,
+                &label,
+                &mut lbl_rc,
+                self.fonts.small_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+
         let vis_count = self.layout.tab_rects.len();
         for (vi, vis) in self.layout.tab_rects.iter().enumerate() {
             let Some(tab) = self.tabs.tabs().get(vis.tab_index) else {
@@ -16257,6 +16816,19 @@ impl BrowserApp {
             };
 
             draw_round_box(hdc, t_rect, radius, bg_col, border_col);
+
+            if let Some(gid) = tab.group_id
+                && let Some(group) = self.tabs.group_by_id(gid)
+            {
+                let g_col = group_color_ref(group.color);
+                let bar_rc = RECT {
+                    left: t_rect.left + self.layout.scale(8),
+                    top: t_rect.top + 1,
+                    right: t_rect.right - self.layout.scale(8),
+                    bottom: t_rect.top + self.layout.scale(3).max(2),
+                };
+                fill_solid_rect(hdc, bar_rc, g_col);
+            }
 
             if is_active {
                 // Square off the bottom edge so active tab merges cleanly into the navigation bar
@@ -16590,10 +17162,25 @@ impl BrowserApp {
             pill_border,
         );
 
-        // Leading site-state / search vector icon inside left edge of pill address bar
+        // Clickable leading site-state / search vector icon inside left edge of pill address bar
+        let site_btn_rc = self.layout.address_site_info_rect;
+        let site_hov = self.hover_target == HitTarget::AddressSiteInfoButton || self.site_info_open;
+        if site_hov {
+            draw_round_box(
+                hdc,
+                site_btn_rc,
+                self.layout.scale(6),
+                pal.bg_btn_hover,
+                if self.site_info_open {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+        }
         let lead_sz = self.layout.scale(16);
-        let lead_left = self.layout.address_pill_rect.left + self.layout.scale(12);
-        let lead_top = self.layout.address_pill_rect.top + (pill_h - lead_sz) / 2;
+        let lead_left = site_btn_rc.left + ((site_btn_rc.right - site_btn_rc.left) - lead_sz) / 2;
+        let lead_top = site_btn_rc.top + ((site_btn_rc.bottom - site_btn_rc.top) - lead_sz) / 2;
         let lead_rc = RECT {
             left: lead_left,
             top: lead_top,
@@ -16661,6 +17248,42 @@ impl BrowserApp {
             icon_stroke,
             is_saved,
         );
+
+        // Download completion indicator badge (clickable to open Downloads panel)
+        if self.download_unread_completed > 0 {
+            let dl_rc = self.layout.toolbar_dl_badge_rect;
+            let dl_hov = self.hover_target == HitTarget::ToolbarDownloadBadge;
+            let dl_prs = self.pressed_target == HitTarget::ToolbarDownloadBadge;
+            let dl_bg = if dl_prs {
+                pal.bg_btn_pressed
+            } else if dl_hov {
+                pal.bg_btn_hover
+            } else {
+                pal.accent_subtle
+            };
+            draw_round_box(hdc, dl_rc, self.layout.scale(7), dl_bg, pal.accent);
+            let icon_box = RECT {
+                left: dl_rc.left + self.layout.scale(5),
+                top: dl_rc.top,
+                right: dl_rc.left + self.layout.scale(23),
+                bottom: dl_rc.bottom,
+            };
+            draw_icon_download(hdc, icon_box, pal.accent, icon_stroke);
+            let mut cnt_rc = RECT {
+                left: icon_box.right,
+                top: dl_rc.top,
+                right: dl_rc.right - self.layout.scale(5),
+                bottom: dl_rc.bottom,
+            };
+            draw_text_line(
+                hdc,
+                &format!("✓{}", self.download_unread_completed),
+                &mut cnt_rc,
+                self.fonts.small_font,
+                pal.accent,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
 
         // Single consolidated Browser Menu button matching Back/Forward/Reload styling
         let menu_hovered = self.hover_target == HitTarget::BrowserMenuToggleButton;
@@ -18029,9 +18652,9 @@ impl BrowserApp {
             let is_selected = self.downloads_selected_row == row.store_index;
             let is_row_hovered = match self.hover_target {
                 HitTarget::DownloadRowCancel(id) => id == row.download_id,
-                HitTarget::DownloadRowShowInFolder(i) | HitTarget::DownloadRowRemove(i) => {
-                    i == row.store_index
-                }
+                HitTarget::DownloadRowOpenFile(i)
+                | HitTarget::DownloadRowShowInFolder(i)
+                | HitTarget::DownloadRowRemove(i) => i == row.store_index,
                 _ => false,
             };
 
@@ -18047,7 +18670,12 @@ impl BrowserApp {
             }
 
             let text_left = row.row_rect.left + self.layout.scale(10);
-            let text_right = (row.primary_btn_rect.left - self.layout.scale(6)).max(text_left + 80);
+            let right_edge_btn = if row.open_btn_rect.right > row.open_btn_rect.left {
+                row.open_btn_rect.left
+            } else {
+                row.primary_btn_rect.left
+            };
+            let text_right = (right_edge_btn - self.layout.scale(6)).max(text_left + 80);
 
             let icon_sz = self.layout.scale(16);
             let icon_top =
@@ -18125,13 +18753,45 @@ impl BrowserApp {
                 if entry.completed_file_exists_on_disk() {
                     ("Show in Folder", true, false)
                 } else {
-                    ("File Missing", false, false)
+                    ("File moved or deleted", false, false)
                 }
             } else if entry.status == DownloadStatus::Canceled {
                 ("Canceled", false, false)
             } else {
                 ("Interrupted", false, false)
             };
+
+            if row.open_btn_rect.right > row.open_btn_rect.left {
+                let open_hov = self.hover_target == HitTarget::DownloadRowOpenFile(row.store_index);
+                draw_round_box(
+                    hdc,
+                    row.open_btn_rect,
+                    self.layout.scale(6),
+                    if open_hov {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_tab_idle
+                    },
+                    if open_hov {
+                        pal.accent
+                    } else {
+                        pal.border_subtle
+                    },
+                );
+                let mut o_rc = row.open_btn_rect;
+                draw_text_line(
+                    hdc,
+                    "Open",
+                    &mut o_rc,
+                    self.fonts.small_font,
+                    if open_hov {
+                        pal.accent
+                    } else {
+                        pal.text_primary
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
 
             let prim_hov = match self.hover_target {
                 HitTarget::DownloadRowCancel(id) => id == row.download_id && primary_enabled,
@@ -18551,6 +19211,19 @@ impl BrowserApp {
             );
             return;
         }
+
+        let scroll_clip_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(32);
+        let saved_scroll_dc = unsafe {
+            let s = windows::Win32::Graphics::Gdi::SaveDC(hdc);
+            let _ = windows::Win32::Graphics::Gdi::IntersectClipRect(
+                hdc,
+                mp.left,
+                scroll_clip_top,
+                mp.right,
+                mp.bottom,
+            );
+            s
+        };
 
         let draw_section_hdr = |title: &str, row_top: i32| {
             let mut sec_rc = RECT {
@@ -19225,6 +19898,54 @@ impl BrowserApp {
                 );
             }
 
+            let blk_rc = self.layout.st_priv_blocker_btn_rect;
+            let mut blk_lbl = RECT {
+                left: mp.left,
+                top: blk_rc.top - self.layout.scale(2),
+                right: blk_rc.left - self.layout.scale(10),
+                bottom: blk_rc.top + self.layout.scale(18),
+            };
+            let blk_on = eff.blocker_enabled;
+            let exc_cnt = eff.blocker_exceptions.len();
+            draw_text_line(
+                hdc,
+                "Tracker & Ad Blocking (opt-in)",
+                &mut blk_lbl,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut blk_desc = RECT {
+                left: mp.left,
+                top: blk_rc.top + self.layout.scale(16),
+                right: blk_rc.left - self.layout.scale(10),
+                bottom: blk_rc.top + self.layout.scale(34),
+            };
+            let desc_txt = if exc_cnt == 0 {
+                "Block known tracker/ad subresources using the bundled KitBrowser list.".to_string()
+            } else {
+                format!(
+                    "Block known tracker/ad subresources ({exc_cnt} site exception{}).",
+                    if exc_cnt == 1 { "" } else { "s" }
+                )
+            };
+            draw_text_line(
+                hdc,
+                &desc_txt,
+                &mut blk_desc,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            draw_pill_switch(
+                hdc,
+                blk_rc,
+                blk_on,
+                self.hover_target == HitTarget::SettingsPrivacyBlockerToggle,
+                false,
+                pal,
+            );
+
             let perms_hdr_y = self.layout.st_priv_reset_perms_btn_rect.top;
             let mut ph_rc = RECT {
                 left: mp.left,
@@ -19574,6 +20295,9 @@ impl BrowserApp {
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_dc);
             }
+        }
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_scroll_dc);
         }
     }
 
@@ -20013,7 +20737,11 @@ impl BrowserApp {
         fill_solid_rect(hdc, left_accent, pal.accent);
 
         let plural = if saved_tab_count == 1 { "tab" } else { "tabs" };
-        let label = format!("Previous session available ({saved_tab_count} {plural})");
+        let label = if self.session_offer_is_crash_recovery {
+            format!("Previous session ended unexpectedly — Restore {saved_tab_count} {plural}?")
+        } else {
+            format!("Previous session available ({saved_tab_count} {plural})")
+        };
         let mut text_rc = RECT {
             left: rc.left + self.layout.scale(16),
             top: rc.top,
@@ -20097,7 +20825,7 @@ impl BrowserApp {
         };
         draw_text_line(
             hdc,
-            "PARKED SESSION TAB · ZERO WEBVIEW2 PROCESSES",
+            "Tab ready to reopen",
             &mut badge_rc,
             self.fonts.small_font,
             pal.accent,
@@ -20106,9 +20834,9 @@ impl BrowserApp {
 
         let mut title_rc = RECT {
             left: self.layout.nt_card_rect.left + self.layout.scale(28),
-            top: self.layout.nt_card_rect.top + self.layout.scale(54),
+            top: self.layout.nt_card_rect.top + self.layout.scale(52),
             right: self.layout.nt_card_rect.right - self.layout.scale(28),
-            bottom: self.layout.nt_card_rect.top + self.layout.scale(92),
+            bottom: self.layout.nt_card_rect.top + self.layout.scale(84),
         };
         draw_text_line(
             hdc,
@@ -20122,30 +20850,15 @@ impl BrowserApp {
         let url_str = tab.display_url();
         let mut url_rc = RECT {
             left: self.layout.nt_card_rect.left + self.layout.scale(28),
-            top: self.layout.nt_card_rect.top + self.layout.scale(96),
+            top: self.layout.nt_card_rect.top + self.layout.scale(86),
             right: self.layout.nt_card_rect.right - self.layout.scale(28),
-            bottom: self.layout.nt_card_rect.top + self.layout.scale(128),
+            bottom: self.layout.nt_card_rect.top + self.layout.scale(112),
         };
         draw_text_line(
             hdc,
             url_str,
             &mut url_rc,
-            self.fonts.ui_font,
-            pal.text_secondary,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
-        let mut info_rc = RECT {
-            left: self.layout.nt_card_rect.left + self.layout.scale(28),
-            top: self.layout.nt_card_rect.top + self.layout.scale(136),
-            right: self.layout.nt_card_rect.right - self.layout.scale(28),
-            bottom: self.layout.nt_card_rect.top + self.layout.scale(172),
-        };
-        draw_text_line(
-            hdc,
-            "All restored tabs stay parked in lightweight Rust memory until you open a page.",
-            &mut info_rc,
-            self.fonts.ui_font,
+            self.fonts.small_font,
             pal.text_secondary,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
@@ -20165,10 +20878,25 @@ impl BrowserApp {
         let mut btn_rc = self.layout.parked_open_btn_rect;
         draw_text_line(
             hdc,
-            "Open Page (Enter / F5)",
+            "Open page",
             &mut btn_rc,
             self.fonts.ui_bold_font,
             pal.accent,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let mut hint_rc = RECT {
+            left: self.layout.nt_card_rect.left + self.layout.scale(28),
+            top: self.layout.parked_open_btn_rect.bottom + self.layout.scale(8),
+            right: self.layout.nt_card_rect.right - self.layout.scale(28),
+            bottom: self.layout.nt_card_rect.bottom - self.layout.scale(12),
+        };
+        draw_text_line(
+            hdc,
+            "Press Enter or F5 to load",
+            &mut hint_rc,
+            self.fonts.small_font,
+            pal.text_secondary,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
@@ -21087,17 +21815,58 @@ impl BrowserApp {
             let mut t_rc = RECT {
                 left: r_rc.left + self.layout.scale(10),
                 top: r_rc.top + self.layout.scale(3),
-                right: r_rc.right - self.layout.scale(10),
+                right: r_rc.right - self.layout.scale(72),
                 bottom: r_rc.top + self.layout.scale(20),
             };
             let prefix = if tab.is_pinned { "● " } else { "" };
+            let grp_prefix = if let Some(gid) = tab.group_id
+                && let Some(g) = self.tabs.group_by_id(gid)
+            {
+                let dot_sz = self.layout.scale(6).max(5);
+                let dot_y = t_rc.top + ((t_rc.bottom - t_rc.top) - dot_sz) / 2;
+                let dot_rc = RECT {
+                    left: t_rc.left,
+                    top: dot_y,
+                    right: t_rc.left + dot_sz,
+                    bottom: dot_y + dot_sz,
+                };
+                let g_col = group_color_ref(g.color);
+                draw_round_box(hdc, dot_rc, dot_sz / 2, g_col, g_col);
+                t_rc.left += dot_sz + self.layout.scale(5);
+                if g.title.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] ", g.title)
+                }
+            } else {
+                String::new()
+            };
             draw_text_line(
                 hdc,
-                &format!("{prefix}{}", tab.title),
+                &format!("{prefix}{grp_prefix}{}", tab.title),
                 &mut t_rc,
                 self.fonts.ui_bold_font,
                 if sel { pal.accent } else { pal.text_primary },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let status_txt = if tab.is_parked { "Parked" } else { "Active" };
+            let mut st_rc = RECT {
+                left: r_rc.right - self.layout.scale(68),
+                top: r_rc.top + self.layout.scale(3),
+                right: r_rc.right - self.layout.scale(10),
+                bottom: r_rc.top + self.layout.scale(20),
+            };
+            draw_text_line(
+                hdc,
+                status_txt,
+                &mut st_rc,
+                self.fonts.small_font,
+                if tab.is_parked {
+                    pal.text_secondary
+                } else {
+                    pal.accent
+                },
+                windows::Win32::Graphics::Gdi::DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let mut u_rc = RECT {
                 left: r_rc.left + self.layout.scale(10),
@@ -23279,6 +24048,889 @@ fn draw_pill_switch(
         pal.text_secondary
     };
     draw_round_box(hdc, knob_rc, knob_d / 2, knob_col, knob_col);
+}
+
+fn group_color_ref(color: crate::tabs::TabGroupColor) -> COLORREF {
+    let (r, g, b) = color.rgb();
+    rgb(r, g, b)
+}
+
+fn next_tab_group_color(color: crate::tabs::TabGroupColor) -> crate::tabs::TabGroupColor {
+    color.next()
+}
+
+fn origin_from_url_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let scheme_idx = trimmed.find("://")?;
+    let scheme = &trimmed[..scheme_idx];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let after = &trimmed[scheme_idx + 3..];
+    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let host = after[..host_end].trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}://{}",
+            scheme.to_ascii_lowercase(),
+            host.to_ascii_lowercase()
+        ))
+    }
+}
+
+fn prompt_group_name_dialog(parent: HWND, current_name: &str) -> Option<String> {
+    use windows::Win32::Graphics::Gdi::COLOR_WINDOW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BS_DEFPUSHBUTTON, GetWindowRect, HMENU, SetForegroundWindow, WS_CAPTION, WS_EX_CLIENTEDGE,
+        WS_SYSMENU, WS_TABSTOP,
+    };
+    struct RenameState {
+        edit: HWND,
+        accepted: bool,
+        done: bool,
+        result: String,
+    }
+    unsafe extern "system" fn rename_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut RenameState;
+        match msg {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as u16;
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    if id == 1 {
+                        st.result = get_window_text_str(st.edit);
+                        st.accepted = true;
+                        st.done = true;
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                        return LRESULT(0);
+                    } else if id == 2 {
+                        st.accepted = false;
+                        st.done = true;
+                        let _ = unsafe { DestroyWindow(hwnd) };
+                        return LRESULT(0);
+                    }
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_CLOSE => {
+                if !ptr.is_null() {
+                    let st = unsafe { &mut *ptr };
+                    st.done = true;
+                }
+                let _ = unsafe { DestroyWindow(hwnd) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let cls = w!("KitbwGroupRenameDlg");
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(rename_wnd_proc),
+        hInstance: hinst.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut core::ffi::c_void),
+        lpszClassName: cls,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+    let mut pr = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(parent, &mut pr);
+    }
+    let dw = 300;
+    let dh = 126;
+    let dx = pr.left + ((pr.right - pr.left) - dw) / 2;
+    let dy = pr.top + ((pr.bottom - pr.top) - dh) / 2;
+    let dlg = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            cls,
+            w!("Rename Tab Group"),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            dx,
+            dy,
+            dw,
+            dh,
+            Some(parent),
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if dlg.is_invalid() {
+        return None;
+    }
+    let edit = unsafe {
+        CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            w!("EDIT"),
+            w!(""),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32),
+            14,
+            16,
+            256,
+            26,
+            Some(dlg),
+            Some(HMENU(std::ptr::dangling_mut::<core::ffi::c_void>())),
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    set_window_text_str(edit, current_name);
+    #[allow(clippy::manual_dangling_ptr)]
+    let _ = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            w!("OK"),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32),
+            110,
+            54,
+            76,
+            26,
+            Some(dlg),
+            Some(HMENU(1 as *mut _)),
+            Some(hinst.into()),
+            None,
+        )
+    };
+    #[allow(clippy::manual_dangling_ptr)]
+    let _ = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("BUTTON"),
+            w!("Cancel"),
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0),
+            194,
+            54,
+            76,
+            26,
+            Some(dlg),
+            Some(HMENU(2 as *mut _)),
+            Some(hinst.into()),
+            None,
+        )
+    };
+    let mut state = RenameState {
+        edit,
+        accepted: false,
+        done: false,
+        result: String::new(),
+    };
+    unsafe {
+        SetWindowLongPtrW(
+            dlg,
+            GWLP_USERDATA,
+            (&mut state as *mut RenameState) as isize,
+        );
+        let _ = EnableWindow(parent, false);
+        let _ = ShowWindow(dlg, SW_SHOW);
+        let _ = SetFocus(Some(edit));
+    }
+    let mut msg = MSG::default();
+    loop {
+        if unsafe { std::ptr::read_volatile(&state.done) } {
+            break;
+        }
+        let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if got.0 <= 0 {
+            break;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize {
+            let _ = unsafe { SendMessageW(dlg, WM_COMMAND, Some(WPARAM(1)), Some(LPARAM(0))) };
+            continue;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+            let _ = unsafe { SendMessageW(dlg, WM_COMMAND, Some(WPARAM(2)), Some(LPARAM(0))) };
+            continue;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    unsafe {
+        let _ = EnableWindow(parent, true);
+        let _ = SetForegroundWindow(parent);
+    }
+    if state.accepted {
+        Some(state.result)
+    } else {
+        None
+    }
+}
+
+const SITE_INFO_POPUP_CLASS: PCWSTR = w!("KitbwSiteInfoPopup");
+const SITE_INFO_POPUP_W: i32 = 324;
+const SITE_INFO_POPUP_H: i32 = 248;
+
+impl BrowserApp {
+    fn sync_blocker_to_host(&self) {
+        let eff = self.settings.effective();
+        self.webview_host
+            .configure_blocker(eff.blocker_enabled, &eff.blocker_exceptions);
+    }
+
+    fn set_blocker_enabled_preference(&mut self, enabled: bool) {
+        let mut next = self.settings.effective();
+        next.blocker_enabled = enabled;
+        let _ = self
+            .settings
+            .apply_and_save(&self._profile_guard.user_data_folder, next);
+        self.sync_blocker_to_host();
+        self.telemetry
+            .log_event("blocker_global_toggled", &format!("\"enabled\":{enabled}"));
+        self.recompute_layout();
+        if self.site_info_open {
+            self.sync_site_info_popup();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn toggle_site_blocker_exception(&mut self, site_key: &str) {
+        let key_owned = site_key.to_string();
+        let is_now_excepted;
+        let mut next = self.settings.effective();
+        if !next.blocker_enabled {
+            next.blocker_enabled = true;
+            next.blocker_exceptions.retain(|e| e != &key_owned);
+            is_now_excepted = false;
+        } else if let Some(pos) = next.blocker_exceptions.iter().position(|e| e == &key_owned) {
+            next.blocker_exceptions.remove(pos);
+            is_now_excepted = false;
+        } else {
+            next.blocker_exceptions.push(key_owned);
+            is_now_excepted = true;
+        }
+        let _ = self
+            .settings
+            .apply_and_save(&self._profile_guard.user_data_folder, next);
+        self.sync_blocker_to_host();
+        self.telemetry.log_event(
+            "blocker_site_exception_toggled",
+            &format!(
+                "\"site\":\"{}\",\"excepted\":{is_now_excepted}",
+                site_key.replace('"', "\\\"")
+            ),
+        );
+        if self.site_info_open {
+            self.sync_site_info_popup();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn show_tab_group_context_menu(&mut self, gid: crate::tabs::TabGroupId, pt: POINT) {
+        let Some(group) = self.tabs.group_by_id(gid).cloned() else {
+            return;
+        };
+        let mut screen_pt = pt;
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut screen_pt);
+            let Ok(hmenu) = windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() else {
+                return;
+            };
+            let col_lbl = pwstr_from_str(if group.collapsed {
+                "Expand group"
+            } else {
+                "Collapse group"
+            });
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                1,
+                PCWSTR(col_lbl.as_ptr()),
+            );
+            let cyc_lbl = pwstr_from_str("Cycle group color");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                2,
+                PCWSTR(cyc_lbl.as_ptr()),
+            );
+            let ren_lbl = pwstr_from_str("Rename group...");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                3,
+                PCWSTR(ren_lbl.as_ptr()),
+            );
+            let ung_lbl = pwstr_from_str("Ungroup (keep tabs open)");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                4,
+                PCWSTR(ung_lbl.as_ptr()),
+            );
+            let cmd = windows::Win32::UI::WindowsAndMessaging::TrackPopupMenu(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD
+                    | windows::Win32::UI::WindowsAndMessaging::TPM_RIGHTBUTTON,
+                screen_pt.x,
+                screen_pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(hmenu);
+            match cmd.0 {
+                1 => {
+                    if self.tabs.toggle_group_collapsed(gid).is_some() {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                2 => {
+                    if self
+                        .tabs
+                        .set_group_color(gid, next_tab_group_color(group.color))
+                    {
+                        self.schedule_session_save();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                3 => {
+                    if let Some(new_name) = prompt_group_name_dialog(self.hwnd, &group.title)
+                        && self.tabs.rename_group(gid, new_name)
+                    {
+                        self.schedule_session_save();
+                        self.recompute_layout();
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+                4 if self.tabs.remove_group(gid) => {
+                    self.schedule_session_save();
+                    self.recompute_layout();
+                    let _ = InvalidateRect(Some(self.hwnd), None, false);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn toggle_site_info_popup(&mut self) {
+        if self.site_info_open {
+            self.close_site_info_popup();
+        } else {
+            self.close_browser_menu();
+            self.site_info_open = true;
+            self.site_info_hover = None;
+            self.sync_site_info_popup();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn close_site_info_popup(&mut self) {
+        if !self.site_info_open {
+            return;
+        }
+        self.site_info_open = false;
+        self.site_info_hover = None;
+        if !self.site_info_hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.site_info_hwnd, SW_HIDE);
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn ensure_site_info_popup_created(&mut self) -> bool {
+        if !self.site_info_hwnd.is_invalid() {
+            return true;
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        if !self.site_info_class_registered {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(site_info_popup_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+                lpszClassName: SITE_INFO_POPUP_CLASS,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+            self.site_info_class_registered = true;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                SITE_INFO_POPUP_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                Some(self.hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut BrowserApp) as isize);
+        }
+        self.site_info_hwnd = hwnd;
+        true
+    }
+
+    fn sync_site_info_popup(&mut self) {
+        if !self.site_info_open {
+            if !self.site_info_hwnd.is_invalid() {
+                unsafe {
+                    let _ = ShowWindow(self.site_info_hwnd, SW_HIDE);
+                }
+            }
+            return;
+        }
+        if self.hwnd.is_invalid() || !self.ensure_site_info_popup_created() {
+            return;
+        }
+        let dpi = self.layout.dpi.max(96) as i32;
+        let popup_w = mul_div(SITE_INFO_POPUP_W, dpi, 96);
+        let popup_h = mul_div(SITE_INFO_POPUP_H, dpi, 96);
+        let btn = self.layout.address_site_info_rect;
+        let mut pt = POINT {
+            x: btn.left,
+            y: btn.bottom + mul_div(6, dpi, 96),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = SetWindowPos(
+                self.site_info_hwnd,
+                None,
+                pt.x,
+                pt.y,
+                popup_w,
+                popup_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+            let _ = ShowWindow(self.site_info_hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(self.site_info_hwnd), None, false);
+        }
+    }
+
+    fn site_info_button_rects(&self, client_rc: RECT) -> (RECT, RECT) {
+        let dpi = self.layout.dpi.max(96) as i32;
+        let pad = mul_div(12, dpi, 96);
+        let btn_h = mul_div(28, dpi, 96);
+        let reset_rc = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(134, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(134, dpi, 96) + btn_h,
+        };
+        let blk_rc = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(204, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(204, dpi, 96) + btn_h,
+        };
+        (reset_rc, blk_rc)
+    }
+
+    fn paint_site_info_popup(&self, hdc: HDC, client_rc: RECT) {
+        let pal = self.palette();
+        let dpi = self.layout.dpi.max(96) as i32;
+        let pad = mul_div(12, dpi, 96);
+        let radius = mul_div(12, dpi, 96);
+        draw_round_box(hdc, client_rc, radius, pal.bg_card, pal.border_active);
+
+        let active_url = self.tabs.active_tab().target_url();
+        let (origin_str, conn_str, conn_ok) = if self.tabs.active_tab().is_settings_tab() {
+            ("kitbw://settings", "Browser internal page", true)
+        } else if let Some(u) = active_url {
+            if u.starts_with("https://") {
+                (u, "Connection is secure (HTTPS)", true)
+            } else if u.starts_with("http://") {
+                (u, "Connection is not encrypted (HTTP)", false)
+            } else {
+                (u, "Browser internal page", true)
+            }
+        } else {
+            ("New Tab", "Browser internal page", true)
+        };
+        let display_origin = active_url
+            .and_then(origin_from_url_str)
+            .unwrap_or_else(|| origin_str.to_string());
+
+        let mut hdr_rc = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(10, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(30, dpi, 96),
+        };
+        draw_text_line(
+            hdc,
+            &display_origin,
+            &mut hdr_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mut conn_rc = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(30, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(48, dpi, 96),
+        };
+        draw_text_line(
+            hdc,
+            conn_str,
+            &mut conn_rc,
+            self.fonts.small_font,
+            if conn_ok {
+                pal.accent
+            } else {
+                pal.warn_nomatch
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let sep1 = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(54, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(55, dpi, 96),
+        };
+        fill_solid_rect(hdc, sep1, pal.border_subtle);
+
+        let perms_borrow = self.webview_host.permissions_handle();
+        let perms = perms_borrow.borrow();
+        let origin_opt = active_url.and_then(origin_from_url_str);
+        let fmt_perm = |kind: crate::permissions::SitePermissionKind| -> &'static str {
+            let Some(ref org) = origin_opt else {
+                return "Ask";
+            };
+            match perms
+                .entries()
+                .iter()
+                .find(|e| &e.origin == org && e.kind == kind)
+            {
+                Some(e) => match e.decision {
+                    crate::permissions::PermissionDecision::Allow => "Allow",
+                    crate::permissions::PermissionDecision::Deny => "Deny",
+                },
+                None => "Ask",
+            }
+        };
+        let has_perms = origin_opt
+            .as_ref()
+            .is_some_and(|org| perms.entries().iter().any(|e| &e.origin == org));
+        let perm_lines = [
+            (
+                "Camera",
+                fmt_perm(crate::permissions::SitePermissionKind::Camera),
+            ),
+            (
+                "Microphone",
+                fmt_perm(crate::permissions::SitePermissionKind::Microphone),
+            ),
+            (
+                "Notifications",
+                fmt_perm(crate::permissions::SitePermissionKind::Notifications),
+            ),
+        ];
+        for (i, (k, v)) in perm_lines.iter().enumerate() {
+            let y = mul_div(62 + (i as i32) * 22, dpi, 96);
+            let mut l_rc = RECT {
+                left: client_rc.left + pad,
+                top: y,
+                right: client_rc.right - pad - mul_div(70, dpi, 96),
+                bottom: y + mul_div(20, dpi, 96),
+            };
+            draw_text_line(
+                hdc,
+                k,
+                &mut l_rc,
+                self.fonts.ui_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let mut v_rc = RECT {
+                left: l_rc.right,
+                top: y,
+                right: client_rc.right - pad,
+                bottom: y + mul_div(20, dpi, 96),
+            };
+            draw_text_line(
+                hdc,
+                v,
+                &mut v_rc,
+                self.fonts.small_font,
+                pal.text_primary,
+                windows::Win32::Graphics::Gdi::DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        let (reset_rc, blk_rc) = self.site_info_button_rects(client_rc);
+        let reset_hov = self.site_info_hover == Some(0) && has_perms;
+        draw_round_box(
+            hdc,
+            reset_rc,
+            mul_div(7, dpi, 96),
+            if reset_hov {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_tab_idle
+            },
+            if reset_hov {
+                pal.accent
+            } else {
+                pal.border_subtle
+            },
+        );
+        let mut r_tr = reset_rc;
+        draw_text_line(
+            hdc,
+            if has_perms {
+                "Reset site permissions"
+            } else {
+                "All permissions at default"
+            },
+            &mut r_tr,
+            self.fonts.small_font,
+            if has_perms {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let sep2 = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(170, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(171, dpi, 96),
+        };
+        fill_solid_rect(hdc, sep2, pal.border_subtle);
+
+        let eff = self.settings.effective();
+        let site_key = active_url.and_then(crate::blocker::normalize_site_key);
+        let site_excepted = site_key
+            .as_ref()
+            .is_some_and(|k| eff.blocker_exceptions.contains(k));
+        let blk_status = if !eff.blocker_enabled {
+            format!(
+                "Tracker blocker: Off ({} blocked)",
+                self.blocked_requests_count
+            )
+        } else if site_excepted {
+            "Tracker blocker: Paused for this site".to_string()
+        } else {
+            format!(
+                "Tracker blocker: Active ({} blocked)",
+                self.blocked_requests_count
+            )
+        };
+        let mut bs_rc = RECT {
+            left: client_rc.left + pad,
+            top: mul_div(178, dpi, 96),
+            right: client_rc.right - pad,
+            bottom: mul_div(198, dpi, 96),
+        };
+        draw_text_line(
+            hdc,
+            &blk_status,
+            &mut bs_rc,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let blk_enabled = site_key.is_some();
+        let blk_hov = self.site_info_hover == Some(1) && blk_enabled;
+        draw_round_box(
+            hdc,
+            blk_rc,
+            mul_div(7, dpi, 96),
+            if blk_hov {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_tab_idle
+            },
+            if blk_hov {
+                pal.accent
+            } else {
+                pal.border_subtle
+            },
+        );
+        let blk_btn_lbl = if !blk_enabled {
+            "Not a web origin"
+        } else if !eff.blocker_enabled {
+            "Enable tracker blocker"
+        } else if site_excepted {
+            "Resume blocking on this site"
+        } else {
+            "Pause blocking on this site"
+        };
+        let mut b_tr = blk_rc;
+        draw_text_line(
+            hdc,
+            blk_btn_lbl,
+            &mut b_tr,
+            self.fonts.small_font,
+            if blk_enabled {
+                pal.text_primary
+            } else {
+                pal.text_disabled
+            },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+}
+
+unsafe extern "system" fn site_info_popup_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut BrowserApp;
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => {
+            LRESULT(windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE as isize)
+        }
+        WM_MOUSEMOVE => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let mut cr = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut cr);
+                }
+                let pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let (reset_rc, blk_rc) = app.site_info_button_rects(cr);
+                let next = if pt_in_rect(reset_rc, pt) {
+                    Some(0)
+                } else if pt_in_rect(blk_rc, pt) {
+                    Some(1)
+                } else {
+                    None
+                };
+                if app.site_info_hover != next {
+                    app.site_info_hover = next;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let mut cr = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut cr);
+                }
+                let pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let (reset_rc, blk_rc) = app.site_info_button_rects(cr);
+                let active_url = app.tabs.active_tab().target_url().map(str::to_string);
+                if pt_in_rect(reset_rc, pt) {
+                    if let Some(ref u) = active_url
+                        && let Some(org) = origin_from_url_str(u)
+                    {
+                        let _ = app
+                            .webview_host
+                            .permissions_handle()
+                            .borrow_mut()
+                            .reset_origin(
+                                &app._profile_guard.user_data_folder,
+                                &org,
+                                !app.is_private,
+                            );
+                        app.sync_site_info_popup();
+                    }
+                } else if pt_in_rect(blk_rc, pt)
+                    && let Some(ref u) = active_url
+                    && let Some(site_key) = crate::blocker::normalize_site_key(u)
+                {
+                    app.toggle_site_blocker_exception(&site_key);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let mut cr = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut cr);
+            }
+            let w = (cr.right - cr.left).max(1);
+            let h = (cr.bottom - cr.top).max(1);
+            let mem_dc = unsafe { CreateCompatibleDC(Some(hdc)) };
+            let mem_bmp = unsafe { CreateCompatibleBitmap(hdc, w, h) };
+            let old_bmp = unsafe { SelectObject(mem_dc, HGDIOBJ(mem_bmp.0)) };
+            if !app_ptr.is_null() {
+                let app = unsafe { &*app_ptr };
+                unsafe {
+                    let _ = SetBkMode(mem_dc, TRANSPARENT);
+                }
+                app.paint_site_info_popup(mem_dc, cr);
+            }
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                    hdc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    Some(mem_dc),
+                    0,
+                    0,
+                    windows::Win32::Graphics::Gdi::SRCCOPY,
+                );
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+                let _ = DeleteDC(mem_dc);
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 #[cfg(test)]

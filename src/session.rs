@@ -23,6 +23,14 @@ pub const MAX_SESSION_TABS: usize = 64;
 pub const SESSION_FILE_NAME: &str = "kitbw_session_v1.dat";
 pub const SESSION_TMP_FILE_NAME: &str = "kitbw_session_v1.dat.tmp";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedTabGroup {
+    pub id: u64,
+    pub title: String,
+    pub color: crate::tabs::TabGroupColor,
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedTabEntry {
     pub committed_url: String,
@@ -31,12 +39,15 @@ pub struct SavedTabEntry {
     pub scroll_y: f64,
     pub safe_to_restore: bool,
     pub is_pinned: bool,
+    pub group_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
     pub version: u32,
     pub active_index: usize,
+    pub clean_exit: bool,
+    pub groups: Vec<SavedTabGroup>,
     pub tabs: Vec<SavedTabEntry>,
 }
 
@@ -138,6 +149,7 @@ pub fn capture_session_from_tabs(tabs: &TabManager) -> SessionSnapshot {
             scroll_y: clean_sy,
             safe_to_restore: true,
             is_pinned: tab.is_pinned,
+            group_id: tab.group_id,
         });
     }
 
@@ -145,9 +157,23 @@ pub fn capture_session_from_tabs(tabs: &TabManager) -> SessionSnapshot {
         mapped_active_idx = saved_tabs.len() - 1;
     }
 
+    let saved_groups = tabs
+        .groups()
+        .iter()
+        .filter(|g| saved_tabs.iter().any(|t| t.group_id == Some(g.id)))
+        .map(|g| SavedTabGroup {
+            id: g.id,
+            title: sanitize_unicode_title(&g.title, "Group"),
+            color: g.color,
+            collapsed: g.collapsed,
+        })
+        .collect();
+
     SessionSnapshot {
         version: SESSION_FORMAT_VERSION,
         active_index: mapped_active_idx,
+        clean_exit: false,
+        groups: saved_groups,
         tabs: saved_tabs,
     }
 }
@@ -177,24 +203,51 @@ pub fn serialize_session(snapshot: &SessionSnapshot) -> String {
     let mut body = String::with_capacity(256 + snapshot.tabs.len() * 160);
     body.push_str(&format!("{SESSION_MAGIC}\t{}\n", snapshot.version));
     body.push_str(&format!(
-        "META\t{}\t{}\n",
+        "META\t{}\t{}\t{}\n",
         snapshot.active_index,
-        snapshot.tabs.len()
+        snapshot.tabs.len(),
+        if snapshot.clean_exit { 1 } else { 0 }
     ));
+    for g in &snapshot.groups {
+        let clean_title = sanitize_unicode_title(&g.title, "Group");
+        body.push_str(&format!(
+            "GROUP\t{}\t{}\t{}\t{}\n",
+            g.id,
+            if g.collapsed { 1 } else { 0 },
+            g.color.as_tag(),
+            clean_title
+        ));
+    }
     for tab in &snapshot.tabs {
         let safe_flag = if tab.safe_to_restore {
             if tab.is_pinned { 3 } else { 1 }
         } else {
             0
         };
-        body.push_str(&format!(
-            "TAB\t{safe_flag}\t{:.1}\t{:.1}\t{}\t{}\n",
-            tab.scroll_x, tab.scroll_y, tab.committed_url, tab.title
-        ));
+        if let Some(gid) = tab.group_id {
+            body.push_str(&format!(
+                "TAB\t{safe_flag}\t{:.1}\t{:.1}\t{}\t{}\t{}\n",
+                tab.scroll_x, tab.scroll_y, tab.committed_url, tab.title, gid
+            ));
+        } else {
+            body.push_str(&format!(
+                "TAB\t{safe_flag}\t{:.1}\t{:.1}\t{}\t{}\n",
+                tab.scroll_x, tab.scroll_y, tab.committed_url, tab.title
+            ));
+        }
     }
     let checksum = fnv1a_64(body.as_bytes());
     body.push_str(&format!("END\t{checksum:016X}\n"));
     body
+}
+
+pub fn mark_session_clean_exit(profile_dir: &Path) {
+    if let SessionLoadOutcome::Loaded { mut snapshot, .. } = load_session(profile_dir)
+        && !snapshot.clean_exit
+    {
+        snapshot.clean_exit = true;
+        let _ = save_session_atomic(profile_dir, &snapshot);
+    }
 }
 
 /// Atomically writes `snapshot` to `<profile_dir>\kitbw_session_v1.dat` via a temporary file
@@ -447,6 +500,7 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
             reason: "missing_tab_count".to_string(),
         };
     };
+    let clean_exit = !matches!(meta_parts.next(), Some("0"));
 
     let raw_active_idx = match active_idx_s.parse::<usize>() {
         Ok(idx) => idx,
@@ -473,19 +527,44 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
         };
     }
 
+    let mut valid_groups = Vec::new();
     let mut valid_tabs = Vec::with_capacity(declared_count);
     let mut skipped_invalid = 0usize;
     let mut mapped_active_idx = 0usize;
+    let mut raw_tab_idx = 0usize;
 
-    for (raw_idx, line) in lines.enumerate() {
+    for line in lines {
         if line.trim().is_empty() {
             continue;
         }
+        if line.starts_with("GROUP\t") {
+            let mut gparts = line.splitn(5, '\t');
+            if let (Some("GROUP"), Some(id_s), Some(col_s), Some(color_s), Some(title_s)) = (
+                gparts.next(),
+                gparts.next(),
+                gparts.next(),
+                gparts.next(),
+                gparts.next(),
+            ) && let Ok(gid) = id_s.parse::<u64>()
+                && gid > 0
+                && valid_groups.len() < MAX_SESSION_TABS
+            {
+                valid_groups.push(SavedTabGroup {
+                    id: gid,
+                    title: sanitize_unicode_title(title_s, "Group"),
+                    color: crate::tabs::TabGroupColor::from_tag(color_s),
+                    collapsed: col_s == "1",
+                });
+            }
+            continue;
+        }
+        let cur_raw_idx = raw_tab_idx;
+        raw_tab_idx += 1;
         if valid_tabs.len() >= MAX_SESSION_TABS {
             skipped_invalid += 1;
             continue;
         }
-        let mut parts = line.splitn(6, '\t');
+        let mut parts = line.split('\t');
         let (Some(tag), Some(safe_s), Some(sx_s), Some(sy_s), Some(url_s), Some(title_s)) = (
             parts.next(),
             parts.next(),
@@ -497,6 +576,10 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
             skipped_invalid += 1;
             continue;
         };
+        let group_id = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|g| *g > 0);
 
         if tag != "TAB" || (safe_s != "1" && safe_s != "3") {
             skipped_invalid += 1;
@@ -525,7 +608,7 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
             .filter(|v| v.is_finite() && *v >= 0.0)
             .unwrap_or(0.0);
 
-        if raw_idx <= raw_active_idx {
+        if cur_raw_idx <= raw_active_idx {
             mapped_active_idx = valid_tabs.len();
         }
 
@@ -537,6 +620,7 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
             scroll_y: sy,
             safe_to_restore: true,
             is_pinned: safe_s == "3",
+            group_id,
         });
     }
 
@@ -558,6 +642,8 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
         snapshot: SessionSnapshot {
             version,
             active_index: mapped_active_idx,
+            clean_exit,
+            groups: valid_groups,
             tabs: valid_tabs,
         },
         skipped_invalid_tabs: skipped_invalid,
@@ -587,6 +673,13 @@ mod tests {
         let snapshot = SessionSnapshot {
             version: SESSION_FORMAT_VERSION,
             active_index: 1,
+            clean_exit: false,
+            groups: vec![SavedTabGroup {
+                id: 1,
+                title: "Docs".to_string(),
+                color: crate::tabs::TabGroupColor::Lavender,
+                collapsed: true,
+            }],
             tabs: vec![
                 SavedTabEntry {
                     committed_url: "https://example.com/ümlaut-path?q=日本語&tab=1".to_string(),
@@ -595,6 +688,7 @@ mod tests {
                     scroll_y: 2400.0,
                     safe_to_restore: true,
                     is_pinned: true,
+                    group_id: Some(1),
                 },
                 SavedTabEntry {
                     committed_url: "http://127.0.0.1:18923/tall.html?tab=2".to_string(),
@@ -603,6 +697,7 @@ mod tests {
                     scroll_y: 4200.0,
                     safe_to_restore: true,
                     is_pinned: false,
+                    group_id: None,
                 },
             ],
         };
@@ -719,5 +814,50 @@ mod tests {
         assert_eq!(snap.tabs.len(), 1);
         assert_eq!(snap.tabs[0].committed_url, "https://example.com/page1");
         assert_eq!(snap.tabs[0].scroll_y, 1200.0);
+    }
+
+    #[test]
+    fn test_101_session_loads_cleanly_and_group_and_clean_exit_roundtrip() {
+        let body_101 =
+            "KITBW_SESSION\t1\nMETA\t0\t1\nTAB\t1\t0\t120\thttps://example.com/a\tPage A\n";
+        let legacy_101 = format!("{body_101}END\t{:016x}\n", fnv1a_64(body_101.as_bytes()));
+        let parsed = match parse_session_str(&legacy_101) {
+            SessionLoadOutcome::Loaded { snapshot, .. } => snapshot,
+            other => panic!("1.0.1 session must parse: {other:?}"),
+        };
+        assert!(parsed.clean_exit);
+        assert!(parsed.groups.is_empty());
+        assert_eq!(parsed.tabs.len(), 1);
+        assert_eq!(parsed.tabs[0].group_id, None);
+
+        let snap = SessionSnapshot {
+            version: SESSION_FORMAT_VERSION,
+            active_index: 0,
+            clean_exit: false,
+            groups: vec![SavedTabGroup {
+                id: 1,
+                title: "Research".to_string(),
+                color: crate::tabs::TabGroupColor::Mint,
+                collapsed: true,
+            }],
+            tabs: vec![SavedTabEntry {
+                committed_url: "https://example.com/r".to_string(),
+                title: "Research Tab".to_string(),
+                scroll_x: 0.0,
+                scroll_y: 42.0,
+                safe_to_restore: true,
+                is_pinned: false,
+                group_id: Some(1),
+            }],
+        };
+        let ser = serialize_session(&snap);
+        let SessionLoadOutcome::Loaded { snapshot: rt, .. } = parse_session_str(&ser) else {
+            panic!("roundtrip 1.1.0 session must parse");
+        };
+        assert!(!rt.clean_exit);
+        assert_eq!(rt.groups.len(), 1);
+        assert_eq!(rt.groups[0].title, "Research");
+        assert!(rt.groups[0].collapsed);
+        assert_eq!(rt.tabs[0].group_id, Some(1));
     }
 }

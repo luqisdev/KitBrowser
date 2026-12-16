@@ -33,7 +33,7 @@ KitBrowser is built for Windows x64 users who want a lightweight, open-source (`
 
 - **Native Win32 Chrome:** Dark Graphite and Midnight themes, custom vector icon family, smooth frame-paced animations (`System` / `On` / `Off`), floating menu and library popups (Bookmarks, History, Downloads), and an integrated native Settings tab.
 - **Low-Memory Lifecycle:** Zero attributable WebView2 processes on cold blank startup or restored standby; single live controller per window with parked-tab state, scroll position, and in-memory media playback checkpoint restoration.
-- **Browsing & Privacy:** Address-bar suggestions from bookmarks and history, tab search (`Ctrl+Shift+A`), reopen closed tab (`Ctrl+Shift+T`), pin/duplicate/copy-link tab context menu, site zoom & `F11` full screen, `Ctrl+P` print / Save as PDF, bookmark HTML import/export & bookmarks bar, new-tab shortcuts, Private Windows, per-origin site permissions, targeted site-data clearing, and manual HTTPS update checking.
+- **Browsing & Privacy:** Address-bar suggestions from bookmarks and history, collapsible color-coded tab groups, unexpected-exit session recovery, MRU tab search (`Ctrl+Shift+A`) with group and parked-status badges, reopen closed tab (`Ctrl+Shift+T`), pin/duplicate/copy-link/group tab context menu, download completion toolbar indicator with **Open** and **Show in Folder**, address-bar site information & permissions popup, opt-in tracker & ad blocking with per-site exceptions, site zoom & `F11` full screen, `Ctrl+P` print / Save as PDF, bookmark HTML import/export & bookmarks bar, new-tab shortcuts, Private Windows, per-origin site permissions, targeted site-data clearing, and manual HTTPS update checking.
 - **Upgrade Compatibility:** Preserves the existing profile directory (`%LOCALAPPDATA%\kitbw\User Data`) and Inno Setup `AppId` (`{8F3B7D92-4C1E-4A6B-9E25-7C04A8D31F62}`) so existing installations upgrade without losing bookmarks, history, or settings.
 
 ## License
@@ -47,8 +47,9 @@ KitBrowser's own source code (`src/`, `build.rs`, build/installer scripts, and p
   - `windows` (`0.62.2`), `windows-core` (`0.62.2`), `windows-collections` (`0.3.2`), `windows-future` (`0.3.2`), `windows-implement` (`0.60.2`), `windows-interface` (`0.59.3`), `windows-link` (`0.2.1`), `windows-numerics` (`0.3.1`), `windows-result` (`0.4.1`), `windows-strings` (`0.5.1`), `windows-threading` (`0.2.1`): `MIT OR Apache-2.0`
   - `proc-macro2` (`1.0.107`), `quote` (`1.0.47`), `syn` (`2.0.119`, `3.0.10`), `thiserror` (`2.0.21`), `thiserror-impl` (`2.0.21`): `MIT OR Apache-2.0`
   - `unicode-ident` (`1.0.27`): `(MIT OR Apache-2.0) AND Unicode-3.0`
-- **Project Artwork & Brand Assets:**
+- **Project Artwork & Bundled Filter List:**
   - Original KitBrowser monogram, wordmark, icon files, and installer wizard graphics in `assets/brand/` and `installer/wizard_*.bmp` (including generator scripts `assets/brand/*.py` and `installer/generate_wizard_assets.py`) are original KitBrowser project assets.
+  - Bundled opt-in tracker & ad filter list `assets/legal/kitbrowser-blocklist-v1.txt` (`v1.0.0`, `GPL-3.0-only`), documented in [TRACKER-LIST-NOTICE.txt](assets/legal/TRACKER-LIST-NOTICE.txt).
 - **External / Proprietary Runtime Components:**
   - `WebView2Loader.dll` (`1.0.3800.47`, `SHA-256: 86545B66CDB0603BC26B626FB9AD610CB6E71F28D468F5EA66DF23B03DDA96D5`, bundled from `Microsoft.Web.WebView2` `1.0.3800.47` via `webview2-com-sys`) is licensed by Microsoft Corporation under the BSD 3-Clause terms and third-party notices in [WEBVIEW2-LICENSE.txt](assets/legal/WEBVIEW2-LICENSE.txt) and [WEBVIEW2-NOTICE.txt](assets/legal/WEBVIEW2-NOTICE.txt).
   - **Microsoft Edge WebView2 Runtime** is a separate system/user-installed Microsoft component (not bundled with KitBrowser).

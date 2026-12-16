@@ -1,0 +1,55 @@
+! KitBrowser Curated Tracker & Ad Filter List
+! Version: 1.0.0
+! License: GPL-3.0-only
+! Source: Maintained in-tree for KitBrowser (assets/legal/kitbrowser-blocklist-v1.txt)
+! Supported syntax:
+!   ! comment
+!   ||domain^        Block host and subdomains
+!   @@||domain^      Allow host and subdomains (exception)
+!   /path/pattern    Block URLs whose path+query contains the substring
+
+! --- Common third-party ad & analytics networks ---
+||doubleclick.net^
+||googlesyndication.com^
+||googleadservices.com^
+||google-analytics.com^
+||googletagmanager.com^
+||adservice.google.com^
+||pagead2.googlesyndication.com^
+||analytics.twitter.com^
+||ads-twitter.com^
+||connect.facebook.net^
+||pixel.facebook.com^
+||bat.bing.com^
+||ads.linkedin.com^
+||px.ads.linkedin.com^
+||adnxs.com^
+||criteo.com^
+||criteo.net^
+||outbrain.com^
+||taboola.com^
+||scorecardresearch.com^
+||quantserve.com^
+||hotjar.com^
+||mixpanel.com^
+||segment.io^
+||segment.com^
+||amplitude.com^
+||sentry-cdn.com^
+||omtrdc.net^
+||demdex.net^
+||pubmatic.com^
+||rubiconproject.com^
+||openx.net^
+||casalemedia.com^
+||adsrvr.org^
+||amazon-adsystem.com^
+||media.net^
+
+! --- Common ad / tracker script & pixel paths ---
+/pagead/js/
+/ads/telemetry.js
+/tracking/pixel
+/tracker.js
+/beacon.js
+ 

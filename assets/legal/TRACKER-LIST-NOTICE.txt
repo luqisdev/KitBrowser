@@ -1,0 +1,10 @@
+KitBrowser Curated Tracker & Ad Filter List Notice
+
+- Source: KitBrowser project-maintained filter list (assets/legal/kitbrowser-blocklist-v1.txt)
+- Version: 1.0.0
+- License: GPL-3.0-only (same license as KitBrowser; redistribution permitted with Corresponding Source)
+- Supported Filter Syntax:
+  - `! ...` : Comment line
+  - `||domain^` : Blocks requests to `domain` and all subdomains (`*.domain`)
+  - `@@||domain^` : Exception rule allowing `domain` and subdomains
+  - `/substring` : Blocks subresource requests whose path or query contains `/substring`

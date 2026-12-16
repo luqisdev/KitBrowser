@@ -163,7 +163,7 @@ impl AnimationMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserSettings {
     /// Built-in search engine for both address bar and new-tab search box (Default: `Bing`).
     pub search_engine: SearchEngine,
@@ -178,6 +178,10 @@ pub struct BrowserSettings {
     pub animations: AnimationMode,
     /// Whether the persistent bookmarks bar is visible below the navigation toolbar (Default: `false`).
     pub show_bookmarks_bar: bool,
+    /// Opt-in tracker & ad blocking via WebView2 request filtering (Default: `false`).
+    pub blocker_enabled: bool,
+    /// Host/origin exceptions where tracker & ad blocking is disabled.
+    pub blocker_exceptions: Vec<String>,
 }
 
 impl Default for BrowserSettings {
@@ -189,6 +193,8 @@ impl Default for BrowserSettings {
             theme: BrowserTheme::Graphite,
             animations: AnimationMode::System,
             show_bookmarks_bar: false,
+            blocker_enabled: false,
+            blocker_exceptions: Vec::new(),
         }
     }
 }
@@ -244,6 +250,25 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
         "PREF\tshow_bookmarks_bar\t{}\n",
         if settings.show_bookmarks_bar { 1 } else { 0 }
     ));
+    body.push_str(&format!(
+        "PREF\tblocker_enabled\t{}\n",
+        if settings.blocker_enabled { 1 } else { 0 }
+    ));
+    if !settings.blocker_exceptions.is_empty() {
+        let joined = settings
+            .blocker_exceptions
+            .iter()
+            .take(128)
+            .map(|s| s.trim())
+            .filter(|s| {
+                !s.is_empty() && !s.contains('\n') && !s.contains('\r') && !s.contains('\t')
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            body.push_str(&format!("PREF\tblocker_exceptions\t{joined}\n"));
+        }
+    }
     let checksum = fnv1a_64(body.as_bytes());
     body.push_str(&format!("END\t{checksum:016X}\n"));
     body
@@ -536,6 +561,25 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                 parsed.show_bookmarks_bar = flag;
                 saw_any_pref = true;
             }
+            "blocker_enabled" => {
+                let Some(flag) = parse_bool_flag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("invalid_bool_for_blocker_enabled '{val}'"),
+                    };
+                };
+                parsed.blocker_enabled = flag;
+                saw_any_pref = true;
+            }
+            "blocker_exceptions" => {
+                parsed.blocker_exceptions = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .take(128)
+                    .map(str::to_string)
+                    .collect();
+                saw_any_pref = true;
+            }
             unknown => {
                 return SettingsLoadOutcome::InvalidOrIncompatible {
                     reason: format!("unsupported_preference_key '{unknown}'"),
@@ -588,7 +632,7 @@ impl SettingsStore {
         let outcome = load_settings_from_disk(profile_dir);
         match &outcome {
             SettingsLoadOutcome::Loaded(loaded) => {
-                self.effective = *loaded;
+                self.effective = loaded.clone();
             }
             SettingsLoadOutcome::NoSettingsFile
             | SettingsLoadOutcome::InvalidOrIncompatible { .. } => {
@@ -599,7 +643,7 @@ impl SettingsStore {
     }
 
     pub fn effective(&self) -> BrowserSettings {
-        self.effective
+        self.effective.clone()
     }
 
     /// Saves `candidate` atomically to `<profile_dir>\kitbw_settings_v1.dat` and updates `self.effective`
@@ -611,7 +655,7 @@ impl SettingsStore {
     ) -> Result<BrowserSettings, String> {
         save_settings_atomic(profile_dir, &candidate)?;
         self.effective = candidate;
-        Ok(self.effective)
+        Ok(self.effective.clone())
     }
 
     /// Restores all preferences to `BrowserSettings::default()` and persists them atomically.
@@ -656,16 +700,18 @@ mod tests {
             theme: BrowserTheme::Midnight,
             animations: AnimationMode::On,
             show_bookmarks_bar: true,
+            blocker_enabled: true,
+            blocker_exceptions: vec!["example.com".to_string()],
         };
         store
-            .apply_and_save(&tmp_dir, custom)
+            .apply_and_save(&tmp_dir, custom.clone())
             .expect("atomic settings save should succeed");
         assert_eq!(store.effective(), custom);
 
         // Reload in a second store instance
         let mut store2 = SettingsStore::new_default();
         let reload_outcome = store2.load_for_profile(&tmp_dir);
-        assert_eq!(reload_outcome, SettingsLoadOutcome::Loaded(custom));
+        assert_eq!(reload_outcome, SettingsLoadOutcome::Loaded(custom.clone()));
         assert_eq!(store2.effective(), custom);
 
         // Restore defaults
@@ -698,9 +744,11 @@ mod tests {
             theme: BrowserTheme::Graphite,
             animations: AnimationMode::System,
             show_bookmarks_bar: false,
+            blocker_enabled: false,
+            blocker_exceptions: Vec::new(),
         };
         store
-            .apply_and_save(&tmp_dir, saved_initial)
+            .apply_and_save(&tmp_dir, saved_initial.clone())
             .expect("save initial settings");
 
         let disk_bytes_before =
@@ -717,6 +765,8 @@ mod tests {
             theme: BrowserTheme::Midnight,
             animations: AnimationMode::Off,
             show_bookmarks_bar: false,
+            blocker_enabled: true,
+            blocker_exceptions: Vec::new(),
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");

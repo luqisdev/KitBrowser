@@ -515,6 +515,93 @@ impl RecentlyClosedTab {
     }
 }
 
+pub type TabGroupId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabGroupColor {
+    Lavender,
+    Sky,
+    Mint,
+    Amber,
+    Coral,
+    Slate,
+}
+
+impl TabGroupColor {
+    pub const ALL: [Self; 6] = [
+        Self::Lavender,
+        Self::Sky,
+        Self::Mint,
+        Self::Amber,
+        Self::Coral,
+        Self::Slate,
+    ];
+
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::Lavender => "lavender",
+            Self::Sky => "sky",
+            Self::Mint => "mint",
+            Self::Amber => "amber",
+            Self::Coral => "coral",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Self {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "sky" => Self::Sky,
+            "mint" => Self::Mint,
+            "amber" => Self::Amber,
+            "coral" => Self::Coral,
+            "slate" => Self::Slate,
+            _ => Self::Lavender,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Lavender => "Lavender",
+            Self::Sky => "Sky",
+            Self::Mint => "Mint",
+            Self::Amber => "Amber",
+            Self::Coral => "Coral",
+            Self::Slate => "Slate",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Lavender => Self::Sky,
+            Self::Sky => Self::Mint,
+            Self::Mint => Self::Amber,
+            Self::Amber => Self::Coral,
+            Self::Coral => Self::Slate,
+            Self::Slate => Self::Lavender,
+        }
+    }
+
+    pub fn rgb(self) -> (u8, u8, u8) {
+        match self {
+            Self::Lavender => (182, 169, 245),
+            Self::Sky => (125, 196, 255),
+            Self::Mint => (114, 214, 165),
+            Self::Amber => (235, 184, 98),
+            Self::Coral => (238, 128, 128),
+            Self::Slate => (148, 163, 184),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabGroup {
+    pub id: TabGroupId,
+    pub title: String,
+    pub color: TabGroupColor,
+    pub collapsed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabRecord {
     pub id: TabId,
@@ -527,6 +614,8 @@ pub struct TabRecord {
     pub visual_state: TabVisualState,
     pub is_parked: bool,
     pub is_pinned: bool,
+    pub group_id: Option<TabGroupId>,
+    pub last_active_seq: u64,
     pub saved_scroll: Option<SavedScrollPosition>,
     pub saved_media: Option<SavedMediaCheckpoint>,
     pub history: TabNavigationHistory,
@@ -545,6 +634,8 @@ impl TabRecord {
             visual_state: TabVisualState::BlankNewTab,
             is_parked: false,
             is_pinned: false,
+            group_id: None,
+            last_active_seq: 0,
             saved_scroll: None,
             saved_media: None,
             history: TabNavigationHistory::new(MAX_TAB_HISTORY_ENTRIES),
@@ -563,6 +654,8 @@ impl TabRecord {
             visual_state: TabVisualState::Settings,
             is_parked: false,
             is_pinned: false,
+            group_id: None,
+            last_active_seq: 0,
             saved_scroll: None,
             saved_media: None,
             history: TabNavigationHistory::new(MAX_TAB_HISTORY_ENTRIES),
@@ -768,9 +861,12 @@ impl TabRecord {
 
 pub struct TabManager {
     tabs: Vec<TabRecord>,
+    groups: Vec<TabGroup>,
     active_index: usize,
     next_tab_id: TabId,
+    next_group_id: TabGroupId,
     next_nav_epoch: u64,
+    next_active_seq: u64,
     recently_closed: VecDeque<RecentlyClosedTab>,
     recently_closed_total_bytes: usize,
     max_recently_closed_tabs: usize,
@@ -779,16 +875,116 @@ pub struct TabManager {
 
 impl TabManager {
     pub fn new() -> Self {
-        let first = TabRecord::new_blank(1);
+        let mut first = TabRecord::new_blank(1);
+        first.last_active_seq = 1;
         Self {
             tabs: vec![first],
+            groups: Vec::new(),
             active_index: 0,
             next_tab_id: 2,
+            next_group_id: 1,
             next_nav_epoch: 1,
+            next_active_seq: 1,
             recently_closed: VecDeque::with_capacity(MAX_RECENTLY_CLOSED_TABS),
             recently_closed_total_bytes: 0,
             max_recently_closed_tabs: MAX_RECENTLY_CLOSED_TABS,
             max_recently_closed_bytes: MAX_RECENTLY_CLOSED_TOTAL_BYTES,
+        }
+    }
+
+    pub fn groups(&self) -> &[TabGroup] {
+        &self.groups
+    }
+
+    pub fn group_by_id(&self, group_id: TabGroupId) -> Option<&TabGroup> {
+        self.groups.iter().find(|g| g.id == group_id)
+    }
+
+    pub fn create_group(&mut self, title: String, color: TabGroupColor) -> TabGroupId {
+        let id = self.next_group_id;
+        self.next_group_id += 1;
+        let clean_title = if title.trim().is_empty() {
+            format!("Group {id}")
+        } else {
+            title.trim().chars().take(40).collect()
+        };
+        self.groups.push(TabGroup {
+            id,
+            title: clean_title,
+            color,
+            collapsed: false,
+        });
+        id
+    }
+
+    pub fn create_group_with_tab(
+        &mut self,
+        tab_id: TabId,
+        title: String,
+        color: TabGroupColor,
+    ) -> Option<TabGroupId> {
+        let _ = self.index_of_id(tab_id)?;
+        let gid = self.create_group(title, color);
+        self.move_tab_to_group(tab_id, Some(gid));
+        Some(gid)
+    }
+
+    pub fn rename_group(&mut self, group_id: TabGroupId, title: String) -> bool {
+        let clean = title.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.title = clean.chars().take(40).collect();
+            return true;
+        }
+        false
+    }
+
+    pub fn set_group_color(&mut self, group_id: TabGroupId, color: TabGroupColor) -> bool {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == group_id) {
+            g.color = color;
+            return true;
+        }
+        false
+    }
+
+    pub fn toggle_group_collapsed(&mut self, group_id: TabGroupId) -> Option<bool> {
+        let g = self.groups.iter_mut().find(|g| g.id == group_id)?;
+        g.collapsed = !g.collapsed;
+        Some(g.collapsed)
+    }
+
+    pub fn remove_group(&mut self, group_id: TabGroupId) -> bool {
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != group_id);
+        for t in &mut self.tabs {
+            if t.group_id == Some(group_id) {
+                t.group_id = None;
+            }
+        }
+        self.groups.len() != before
+    }
+
+    pub fn move_tab_to_group(&mut self, tab_id: TabId, group_id: Option<TabGroupId>) -> bool {
+        if let Some(gid) = group_id
+            && self.group_by_id(gid).is_none()
+        {
+            return false;
+        }
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        t.group_id = group_id;
+        true
+    }
+
+    pub fn restore_groups(&mut self, restored: &[TabGroup], tab_group_ids: &[Option<TabGroupId>]) {
+        self.groups = restored.to_vec();
+        let max_id = self.groups.iter().map(|g| g.id).max().unwrap_or(0);
+        self.next_group_id = max_id + 1;
+        for (tab, gid_opt) in self.tabs.iter_mut().zip(tab_group_ids.iter()) {
+            tab.group_id = (*gid_opt).filter(|gid| self.groups.iter().any(|g| g.id == *gid));
         }
     }
 
@@ -992,7 +1188,11 @@ impl TabManager {
     pub fn add_blank_tab(&mut self, select: bool) -> (TabId, usize) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let record = TabRecord::new_blank(id);
+        let mut record = TabRecord::new_blank(id);
+        if select {
+            self.next_active_seq += 1;
+            record.last_active_seq = self.next_active_seq;
+        }
         self.tabs.push(record);
         let idx = self.tabs.len() - 1;
         if select {
@@ -1013,7 +1213,11 @@ impl TabManager {
     pub fn add_settings_tab(&mut self, select: bool) -> (TabId, usize) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let record = TabRecord::new_settings(id);
+        let mut record = TabRecord::new_settings(id);
+        if select {
+            self.next_active_seq += 1;
+            record.last_active_seq = self.next_active_seq;
+        }
         self.tabs.push(record);
         let idx = self.tabs.len() - 1;
         if select {
@@ -1164,7 +1368,8 @@ impl TabManager {
 
     pub fn search_tabs(&self, query: &str) -> Vec<(usize, TabId)> {
         let q = query.trim().to_lowercase();
-        self.tabs
+        let mut matches: Vec<(usize, TabId, u64)> = self
+            .tabs
             .iter()
             .enumerate()
             .filter(|(_, t)| {
@@ -1174,8 +1379,12 @@ impl TabManager {
                 let url = t.target_url().unwrap_or("");
                 t.title.to_lowercase().contains(&q) || url.to_lowercase().contains(&q)
             })
-            .map(|(i, t)| (i, t.id))
-            .collect()
+            .map(|(i, t)| (i, t.id, t.last_active_seq))
+            .collect();
+        if q.is_empty() {
+            matches.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        }
+        matches.into_iter().map(|(i, id, _)| (i, id)).collect()
     }
 
     pub fn select_index(&mut self, index: usize) -> bool {
@@ -1183,6 +1392,8 @@ impl TabManager {
             return false;
         }
         self.active_index = index;
+        self.next_active_seq += 1;
+        self.tabs[index].last_active_seq = self.next_active_seq;
         self.bump_epoch();
         true
     }
@@ -1666,5 +1877,46 @@ mod tests {
         assert_eq!(mgr.index_of_id(id0), Some(0));
         assert_eq!(mgr.index_of_id(id1), Some(1));
         assert_eq!(mgr.index_of_id(id2), Some(2));
+    }
+
+    #[test]
+    fn test_tab_groups_collapse_keeps_parked_and_remove_keeps_tabs_open() {
+        let mut mgr = TabManager::new();
+        let id1 = mgr.add_parked_tab("https://example.com/g1".into(), "Group One".into());
+        let id2 = mgr.add_parked_tab("https://example.com/g2".into(), "Group Two".into());
+        let gid = mgr
+            .create_group_with_tab(id1, "Work".into(), TabGroupColor::Sky)
+            .expect("group created");
+        assert!(mgr.move_tab_to_group(id2, Some(gid)));
+        assert_eq!(mgr.tabs()[1].group_id, Some(gid));
+        assert_eq!(mgr.tabs()[2].group_id, Some(gid));
+
+        // Collapsing group must not wake parked tabs
+        assert_eq!(mgr.toggle_group_collapsed(gid), Some(true));
+        assert!(mgr.tabs()[1].is_parked);
+        assert!(mgr.tabs()[2].is_parked);
+
+        // Removing group must keep tabs open and clear their group_id
+        assert!(mgr.remove_group(gid));
+        assert!(mgr.groups().is_empty());
+        assert_eq!(mgr.tabs().len(), 3);
+        assert_eq!(mgr.tabs()[1].group_id, None);
+        assert_eq!(mgr.tabs()[2].group_id, None);
+    }
+
+    #[test]
+    fn test_tab_search_empty_query_orders_by_mru() {
+        let mut mgr = TabManager::new();
+        let id0 = mgr.tabs()[0].id;
+        let id1 = mgr.add_parked_tab("https://example.com/1".into(), "Alpha".into());
+        let id2 = mgr.add_parked_tab("https://example.com/2".into(), "Beta".into());
+        assert!(mgr.select_index(1)); // Activate Alpha (id1)
+        assert!(mgr.select_index(0)); // Activate id0 most recently
+
+        let mru = mgr.search_tabs("");
+        assert_eq!(mru.len(), 3);
+        assert_eq!(mgr.tabs()[mru[0].0].id, id0);
+        assert_eq!(mgr.tabs()[mru[1].0].id, id1);
+        assert_eq!(mgr.tabs()[mru[2].0].id, id2);
     }
 }

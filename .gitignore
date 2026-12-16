@@ -1,9 +1,10 @@
 # Build outputs
 /target/
 
-# Local development report and release packages
+# Local development report, release packages, and local archive
 /REPORT.md
 /release/
+/archive/
 
 # Local benchmark captures, raw logs, and test profiles (curated public harness is allowlisted below)
 /benchmarks/*

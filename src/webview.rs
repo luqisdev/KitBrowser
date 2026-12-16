@@ -33,6 +33,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN, COREWEBVIEW2_DOWNLOAD_STATE,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_28,
     ICoreWebView2BytesReceivedChangedEventHandler, ICoreWebView2Controller, ICoreWebView2Deferral,
     ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2DownloadOperation,
@@ -46,7 +47,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2NewWindowRequestedEventHandler,
     ICoreWebView2SourceChangedEventArgs, ICoreWebView2SourceChangedEventHandler,
     ICoreWebView2StateChangedEventHandler, ICoreWebView2WebMessageReceivedEventArgs,
-    ICoreWebView2WebMessageReceivedEventHandler,
+    ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2WebResourceRequestedEventHandler,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
@@ -55,7 +57,8 @@ use webview2_com::{
     FindActiveMatchIndexChangedEventHandler, FindMatchCountChangedEventHandler,
     FindStartCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, WebMessageReceivedEventHandler, pwstr_from_str, take_pwstr,
+    StateChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+    pwstr_from_str, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows_core::{BOOL, Interface, PCWSTR};
@@ -115,6 +118,11 @@ pub enum WebViewEvent {
         origin: String,
         kind: crate::permissions::SitePermissionKind,
         allowed: bool,
+    },
+    ResourceBlocked {
+        tab_id: TabId,
+        epoch: u64,
+        url: String,
     },
     SiteDataCleared {
         origin: String,
@@ -225,6 +233,7 @@ pub struct LiveController {
     pub web_message_token: i64,
     pub new_window_token: i64,
     pub download_starting_token: Option<i64>,
+    pub web_resource_token: Option<i64>,
     pub find_controller: Option<ICoreWebView2Find>,
     pub find_options: Option<ICoreWebView2FindOptions>,
     pub find_active_match_token: Option<i64>,
@@ -841,6 +850,9 @@ tryRestore();
             {
                 let _ = wv4.remove_DownloadStarting(dl_tok);
             }
+            if let Some(wr_tok) = self.web_resource_token {
+                let _ = self.webview.remove_WebResourceRequested(wr_tok);
+            }
             let _ = self.controller.SetIsVisible(false);
             let _ = self.controller.Close();
         }
@@ -862,6 +874,8 @@ pub struct WebViewHost {
     early_nav_dispatch: bool,
     next_download_id: Rc<Cell<u64>>,
     permissions: Rc<std::cell::RefCell<crate::permissions::SitePermissionsStore>>,
+    blocker: Rc<std::cell::RefCell<crate::blocker::BlockerEngine>>,
+    active_page_url: Rc<std::cell::RefCell<Option<String>>>,
     ephemeral_clear_controller: Rc<std::cell::RefCell<Option<ICoreWebView2Controller>>>,
     anchor_controller: Rc<std::cell::RefCell<Option<ICoreWebView2Controller>>>,
     anchor_creating: Rc<Cell<bool>>,
@@ -893,6 +907,11 @@ impl WebViewHost {
             permissions: Rc::new(std::cell::RefCell::new(
                 crate::permissions::SitePermissionsStore::new_unloaded(),
             )),
+            blocker: Rc::new(std::cell::RefCell::new(crate::blocker::BlockerEngine::new(
+                false,
+                &[],
+            ))),
+            active_page_url: Rc::new(std::cell::RefCell::new(None)),
             ephemeral_clear_controller: Rc::new(std::cell::RefCell::new(None)),
             anchor_controller: Rc::new(std::cell::RefCell::new(None)),
             anchor_creating: Rc::new(Cell::new(false)),
@@ -914,6 +933,16 @@ impl WebViewHost {
         &self,
     ) -> Rc<std::cell::RefCell<crate::permissions::SitePermissionsStore>> {
         Rc::clone(&self.permissions)
+    }
+
+    pub fn configure_blocker(&self, enabled: bool, exceptions: &[String]) {
+        let mut b = self.blocker.borrow_mut();
+        b.set_enabled(enabled);
+        b.set_exceptions(exceptions);
+    }
+
+    pub fn set_active_page_url(&self, url: Option<String>) {
+        *self.active_page_url.borrow_mut() = url;
     }
 
     pub fn has_environment(&self) -> bool {
@@ -1340,6 +1369,15 @@ impl WebViewHost {
                 Rc::clone(&self.next_download_id),
                 Rc::clone(&sink),
             );
+            let web_resource_token = register_web_resource_requested(
+                &webview,
+                self.environment.as_ref(),
+                tab_id,
+                epoch,
+                Rc::clone(&self.blocker),
+                Rc::clone(&self.active_page_url),
+                Rc::clone(&sink),
+            );
 
             if self.scroll_restore_enabled {
                 let script_wide = pwstr_from_str(TOP_LEVEL_SCROLL_TRACKER_SCRIPT);
@@ -1415,6 +1453,7 @@ impl WebViewHost {
                 web_message_token,
                 new_window_token,
                 download_starting_token,
+                web_resource_token,
                 find_controller,
                 find_options,
                 find_active_match_token,
@@ -1456,6 +1495,15 @@ impl WebViewHost {
             Rc::clone(&self.next_download_id),
             Rc::clone(&sink),
         );
+        let web_resource_token = register_web_resource_requested(
+            &webview,
+            self.environment.as_ref(),
+            tab_id,
+            epoch,
+            Rc::clone(&self.blocker),
+            Rc::clone(&self.active_page_url),
+            Rc::clone(&sink),
+        );
 
         if self.scroll_restore_enabled {
             let script_wide = pwstr_from_str(TOP_LEVEL_SCROLL_TRACKER_SCRIPT);
@@ -1494,6 +1542,7 @@ impl WebViewHost {
             web_message_token,
             new_window_token,
             download_starting_token,
+            web_resource_token,
             find_controller,
             find_options,
             find_active_match_token,
@@ -2001,6 +2050,84 @@ fn register_permission_requested(
     unsafe {
         if webview
             .add_PermissionRequested(&handler, &mut token)
+            .is_ok()
+        {
+            Some(token)
+        } else {
+            None
+        }
+    }
+}
+
+fn register_web_resource_requested(
+    webview: &ICoreWebView2,
+    env: Option<&ICoreWebView2Environment>,
+    tab_id: TabId,
+    epoch: u64,
+    blocker: Rc<std::cell::RefCell<crate::blocker::BlockerEngine>>,
+    active_page_url: Rc<std::cell::RefCell<Option<String>>>,
+    sink: EventSink,
+) -> Option<i64> {
+    let env_clone = env.cloned()?;
+    let star_w = pwstr_from_str("*");
+    unsafe {
+        let _ = webview.AddWebResourceRequestedFilter(
+            PCWSTR(star_w.as_ptr()),
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+        );
+    }
+    let handler: ICoreWebView2WebResourceRequestedEventHandler =
+        WebResourceRequestedEventHandler::create(Box::new(
+            move |_sender, args: Option<ICoreWebView2WebResourceRequestedEventArgs>| {
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                unsafe {
+                    let mut ctx = Default::default();
+                    let _ = args.ResourceContext(&mut ctx);
+                    let is_document = ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT;
+                    let Ok(req) = args.Request() else {
+                        return Ok(());
+                    };
+                    let mut uri_ptr = windows_core::PWSTR::null();
+                    if req.Uri(&mut uri_ptr).is_err() {
+                        return Ok(());
+                    }
+                    let uri = take_pwstr(uri_ptr);
+                    if is_document {
+                        *active_page_url.borrow_mut() = Some(uri);
+                        return Ok(());
+                    }
+                    let should_block = blocker.borrow().should_block_request(
+                        active_page_url.borrow().as_deref(),
+                        &uri,
+                        false,
+                    );
+                    if should_block {
+                        let reason_w = pwstr_from_str("Blocked");
+                        let headers_w = pwstr_from_str("Content-Type: text/plain");
+                        if let Ok(resp) = env_clone.CreateWebResourceResponse(
+                            None,
+                            403,
+                            PCWSTR(reason_w.as_ptr()),
+                            PCWSTR(headers_w.as_ptr()),
+                        ) {
+                            let _ = args.SetResponse(Some(&resp));
+                            sink(WebViewEvent::ResourceBlocked {
+                                tab_id,
+                                epoch,
+                                url: uri,
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            },
+        ));
+    let mut token = 0i64;
+    unsafe {
+        if webview
+            .add_WebResourceRequested(&handler, &mut token)
             .is_ok()
         {
             Some(token)

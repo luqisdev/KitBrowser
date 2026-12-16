@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod bench;
+mod blocker;
 mod bookmarks;
 mod browsing_history;
 mod downloads;
