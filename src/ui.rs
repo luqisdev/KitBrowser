@@ -80,6 +80,8 @@ use crate::webview::{EventSink, WebViewEvent, WebViewHost, format_download_inter
 const WM_APP_WEBVIEW_EVENT: u32 = WM_USER + 42;
 const WM_APP_WINDOW_READY: u32 = WM_USER + 43;
 const WM_APP_UPDATE_CHECK_DONE: u32 = WM_USER + 44;
+const WM_APP_UPDATE_DOWNLOAD_UPDATED: u32 = WM_USER + 45;
+const TIMER_AUTO_UPDATE_CHECK: usize = 201;
 
 const ID_EDIT_ADDRESS: usize = 1001;
 const ID_EDIT_NEWTAB_SEARCH: usize = 1002;
@@ -343,8 +345,10 @@ enum HitTarget {
     SettingsPrivacyResetPermsButton,
     SettingsPrivacyBlockerToggle,
     SettingsDefaultBrowserButton,
+    SettingsAutoUpdateToggleButton,
     SettingsCheckUpdatesButton,
     SettingsOpenUpdateUrlButton,
+    SettingsUpdateRestartOrRetryButton,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -497,8 +501,10 @@ struct LayoutMetrics {
     st_priv_blocker_btn_rect: RECT,
     st_priv_perm_revoke_rects: Vec<(usize, RECT)>,
     st_about_default_browser_rect: RECT,
+    st_about_auto_update_rect: RECT,
     st_about_check_updates_rect: RECT,
     st_about_open_update_rect: RECT,
+    st_about_restart_or_retry_rect: RECT,
     st_search_pill_rect: RECT,
     st_search_edit_rect: RECT,
     st_clear_search_btn_rect: RECT,
@@ -757,6 +763,10 @@ pub struct BrowserApp {
     update_checking: bool,
     update_result: Option<crate::updater::UpdateCheckOutcome>,
     update_async_slot: std::sync::Arc<std::sync::Mutex<Option<crate::updater::UpdateCheckOutcome>>>,
+    update_download_slot: std::sync::Arc<std::sync::Mutex<crate::updater::UpdateDownloadState>>,
+    update_download_state: crate::updater::UpdateDownloadState,
+    update_bg_started: bool,
+    update_is_installed_copy: bool,
     addr_suggest_hwnd: HWND,
     addr_suggest_items: Vec<AddressSuggestion>,
     addr_suggest_selected: Option<usize>,
@@ -1203,6 +1213,12 @@ impl BrowserApp {
             update_checking: false,
             update_result: None,
             update_async_slot: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            update_download_slot: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::updater::UpdateDownloadState::Idle,
+            )),
+            update_download_state: crate::updater::UpdateDownloadState::Idle,
+            update_bg_started: false,
+            update_is_installed_copy: crate::updater::is_installed_copy(),
             addr_suggest_hwnd: HWND::default(),
             addr_suggest_items: Vec::new(),
             addr_suggest_selected: None,
@@ -1409,6 +1425,17 @@ impl BrowserApp {
                 app.update_checking = false;
                 if let Ok(mut guard) = app.update_async_slot.lock() {
                     app.update_result = guard.take();
+                }
+                app.on_update_check_completed();
+                app.recompute_layout();
+                unsafe {
+                    let _ = InvalidateRect(Some(app.hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_APP_UPDATE_DOWNLOAD_UPDATED => {
+                if let Ok(guard) = app.update_download_slot.lock() {
+                    app.update_download_state = guard.clone();
                 }
                 app.recompute_layout();
                 unsafe {
@@ -1860,6 +1887,23 @@ impl BrowserApp {
         if self.bench_opts.verify_phase13_ui_spec.is_some() {
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_PHASE13_UI_VERIFY_SUITE, 100, None);
+            }
+        }
+
+        if std::env::args().any(|a| a == "--reopen-session") && self.pending_session_offer.is_some()
+        {
+            self.restore_offered_session();
+        }
+
+        let has_explicit_feed = std::env::var("KITBW_UPDATE_FEED_URL")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if !self.is_private
+            && self.settings.effective().auto_update_enabled
+            && (has_explicit_feed || self.bench_opts.log_path.is_none())
+        {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_AUTO_UPDATE_CHECK, 1200, None);
             }
         }
 
@@ -3636,23 +3680,46 @@ impl BrowserApp {
                     right: mp.left + 12 + self.layout.scale(196),
                     bottom: y1 + b_h,
                 };
-                let y2 = y1 + b_h + self.layout.scale(24);
+                let y_auto = y1 + b_h + self.layout.scale(18);
+                let sw_w = self.layout.scale(44);
+                let sw_h = self.layout.scale(24);
+                self.layout.st_about_auto_update_rect = RECT {
+                    left: mp.right - sw_w - 8,
+                    top: y_auto,
+                    right: mp.right - 8,
+                    bottom: y_auto + sw_h,
+                };
+                let y2 = y_auto + self.layout.scale(42);
                 self.layout.st_about_check_updates_rect = RECT {
                     left: mp.left + 12,
                     top: y2,
                     right: mp.left + 12 + self.layout.scale(164),
                     bottom: y2 + b_h,
                 };
+                let mut next_x = self.layout.st_about_check_updates_rect.right + 10;
+                self.layout.st_about_restart_or_retry_rect = match &self.update_download_state {
+                    crate::updater::UpdateDownloadState::ReadyToInstall { .. }
+                    | crate::updater::UpdateDownloadState::Failed { .. } => {
+                        let w = self.layout.scale(172);
+                        let rc = RECT {
+                            left: next_x,
+                            top: y2,
+                            right: next_x + w,
+                            bottom: y2 + b_h,
+                        };
+                        next_x = rc.right + 10;
+                        rc
+                    }
+                    _ => RECT::default(),
+                };
                 self.layout.st_about_open_update_rect = if matches!(
                     self.update_result,
                     Some(crate::updater::UpdateCheckOutcome::UpdateAvailable { .. })
                 ) {
                     RECT {
-                        left: self.layout.st_about_check_updates_rect.right + 10,
+                        left: next_x,
                         top: y2,
-                        right: self.layout.st_about_check_updates_rect.right
-                            + 10
-                            + self.layout.scale(164),
+                        right: next_x + self.layout.scale(164),
                         bottom: y2 + b_h,
                     }
                 } else {
@@ -3660,7 +3727,9 @@ impl BrowserApp {
                 };
             } else {
                 self.layout.st_about_default_browser_rect = RECT::default();
+                self.layout.st_about_auto_update_rect = RECT::default();
                 self.layout.st_about_check_updates_rect = RECT::default();
+                self.layout.st_about_restart_or_retry_rect = RECT::default();
                 self.layout.st_about_open_update_rect = RECT::default();
             }
 
@@ -10639,8 +10708,14 @@ impl BrowserApp {
             if pt_in_rect(self.layout.st_about_default_browser_rect, pt) {
                 return HitTarget::SettingsDefaultBrowserButton;
             }
+            if pt_in_rect(self.layout.st_about_auto_update_rect, pt) {
+                return HitTarget::SettingsAutoUpdateToggleButton;
+            }
             if pt_in_rect(self.layout.st_about_check_updates_rect, pt) {
                 return HitTarget::SettingsCheckUpdatesButton;
+            }
+            if pt_in_rect(self.layout.st_about_restart_or_retry_rect, pt) {
+                return HitTarget::SettingsUpdateRestartOrRetryButton;
             }
             if pt_in_rect(self.layout.st_about_open_update_rect, pt) {
                 return HitTarget::SettingsOpenUpdateUrlButton;
@@ -11463,8 +11538,15 @@ impl BrowserApp {
                 HitTarget::SettingsDefaultBrowserButton => {
                     self.open_windows_default_apps();
                 }
+                HitTarget::SettingsAutoUpdateToggleButton => {
+                    let cur = self.settings.effective().auto_update_enabled;
+                    self.set_auto_update_enabled_preference(!cur);
+                }
                 HitTarget::SettingsCheckUpdatesButton => {
                     self.start_manual_update_check();
+                }
+                HitTarget::SettingsUpdateRestartOrRetryButton => {
+                    self.handle_update_restart_or_retry();
                 }
                 HitTarget::SettingsOpenUpdateUrlButton => {
                     self.open_update_download_url();
@@ -12126,6 +12208,15 @@ impl BrowserApp {
                 );
                 if let Some(url) = self.bench_opts.initial_url.clone() {
                     self.submit_input(&url, false);
+                }
+            }
+            TIMER_AUTO_UPDATE_CHECK => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_AUTO_UPDATE_CHECK);
+                }
+                if !self.update_bg_started && self.settings.effective().auto_update_enabled {
+                    self.update_bg_started = true;
+                    self.start_manual_update_check();
                 }
             }
             _ => {}
@@ -20073,6 +20164,30 @@ impl BrowserApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
+            let auto_rc = self.layout.st_about_auto_update_rect;
+            let mut auto_lbl = RECT {
+                left: mp.left + 12,
+                top: auto_rc.top - self.layout.scale(2),
+                right: auto_rc.left - self.layout.scale(10),
+                bottom: auto_rc.top + self.layout.scale(26),
+            };
+            draw_text_line(
+                hdc,
+                "Automatically check for and download updates",
+                &mut auto_lbl,
+                self.fonts.ui_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            draw_pill_switch(
+                hdc,
+                auto_rc,
+                eff.auto_update_enabled,
+                self.hover_target == HitTarget::SettingsAutoUpdateToggleButton,
+                false,
+                pal,
+            );
+
             draw_round_box(
                 hdc,
                 self.layout.st_about_check_updates_rect,
@@ -20094,6 +20209,35 @@ impl BrowserApp {
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
+            if self.layout.st_about_restart_or_retry_rect.right
+                > self.layout.st_about_restart_or_retry_rect.left
+            {
+                let is_ready = matches!(
+                    self.update_download_state,
+                    crate::updater::UpdateDownloadState::ReadyToInstall { .. }
+                );
+                draw_round_box(
+                    hdc,
+                    self.layout.st_about_restart_or_retry_rect,
+                    self.layout.scale(8),
+                    pal.accent,
+                    pal.accent,
+                );
+                let mut rr_tr = self.layout.st_about_restart_or_retry_rect;
+                draw_text_line(
+                    hdc,
+                    if is_ready {
+                        "Update and restart"
+                    } else {
+                        "Retry download"
+                    },
+                    &mut rr_tr,
+                    self.fonts.ui_bold_font,
+                    pal.bg_canvas,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+
             if self.layout.st_about_open_update_rect.right
                 > self.layout.st_about_open_update_rect.left
             {
@@ -20101,41 +20245,79 @@ impl BrowserApp {
                     hdc,
                     self.layout.st_about_open_update_rect,
                     self.layout.scale(8),
-                    pal.accent,
-                    pal.accent,
+                    pal.bg_tab_idle,
+                    pal.border_subtle,
                 );
                 let mut ou_tr = self.layout.st_about_open_update_rect;
                 draw_text_line(
                     hdc,
                     "Open download page",
                     &mut ou_tr,
-                    self.fonts.ui_bold_font,
-                    pal.bg_canvas,
+                    self.fonts.small_font,
+                    pal.text_primary,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
 
-            let status_txt = match &self.update_result {
-                None if self.update_checking => "Checking update feed...".to_string(),
-                None => "Updates are only checked when you click Check for updates.".to_string(),
-                Some(crate::updater::UpdateCheckOutcome::NotConfigured) => {
-                    "Update feed is not configured in this prerelease build.".to_string()
+            let status_txt = match &self.update_download_state {
+                crate::updater::UpdateDownloadState::Downloading {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    if *total_bytes > 0 {
+                        let pct = ((*downloaded_bytes as f64) * 100.0 / (*total_bytes as f64))
+                            .clamp(0.0, 100.0);
+                        format!(
+                            "Downloading KitBrowser {version}: {pct:.0}% ({:.2} / {:.2} MiB)",
+                            *downloaded_bytes as f64 / (1024.0 * 1024.0),
+                            *total_bytes as f64 / (1024.0 * 1024.0),
+                        )
+                    } else {
+                        format!(
+                            "Downloading KitBrowser {version}: {:.2} MiB",
+                            *downloaded_bytes as f64 / (1024.0 * 1024.0),
+                        )
+                    }
                 }
-                Some(crate::updater::UpdateCheckOutcome::UpToDate { current_version }) => {
-                    format!("KitBrowser {current_version} is up to date.")
+                crate::updater::UpdateDownloadState::ReadyToInstall { version, .. } => {
+                    format!("KitBrowser {version} verified and ready to install.")
                 }
-                Some(crate::updater::UpdateCheckOutcome::UpdateAvailable {
-                    latest_version,
-                    ..
-                }) => {
-                    format!("Update available: KitBrowser {latest_version}")
+                crate::updater::UpdateDownloadState::PortableAvailable { version, .. } => {
+                    format!(
+                        "Update available: KitBrowser {version} (portable copy — use Open download page)."
+                    )
                 }
-                Some(crate::updater::UpdateCheckOutcome::OfflineOrNetworkError { detail }) => {
-                    format!("Offline / network error: {detail}")
+                crate::updater::UpdateDownloadState::Failed { detail, .. } => {
+                    format!("Update download/verification failed: {detail}")
                 }
-                Some(crate::updater::UpdateCheckOutcome::InvalidResponse { detail }) => {
-                    format!("Invalid update response: {detail}")
-                }
+                crate::updater::UpdateDownloadState::Idle => match &self.update_result {
+                    None if self.update_checking => "Checking update feed...".to_string(),
+                    None if eff.auto_update_enabled => {
+                        "Automatic background update checks are enabled.".to_string()
+                    }
+                    None => {
+                        "Updates are only checked when you click Check for updates.".to_string()
+                    }
+                    Some(crate::updater::UpdateCheckOutcome::NotConfigured) => {
+                        "Update feed is not configured in this build.".to_string()
+                    }
+                    Some(crate::updater::UpdateCheckOutcome::UpToDate { current_version }) => {
+                        format!("KitBrowser {current_version} is up to date.")
+                    }
+                    Some(crate::updater::UpdateCheckOutcome::UpdateAvailable {
+                        latest_version,
+                        ..
+                    }) => {
+                        format!("Update available: KitBrowser {latest_version}")
+                    }
+                    Some(crate::updater::UpdateCheckOutcome::OfflineOrNetworkError { detail }) => {
+                        format!("Offline / network error: {detail}")
+                    }
+                    Some(crate::updater::UpdateCheckOutcome::InvalidResponse { detail }) => {
+                        format!("Invalid update response: {detail}")
+                    }
+                },
             };
             let mut st_rc = RECT {
                 left: mp.left + 12,
@@ -21670,6 +21852,175 @@ impl BrowserApp {
         });
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn set_auto_update_enabled_preference(&mut self, enabled: bool) {
+        let mut next = self.settings.effective();
+        next.auto_update_enabled = enabled;
+        let _ = self
+            .settings
+            .apply_and_save(&self._profile_guard.user_data_folder, next);
+        self.telemetry
+            .log_event("auto_update_toggled", &format!("\"enabled\":{enabled}"));
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn on_update_check_completed(&mut self) {
+        let Some(crate::updater::UpdateCheckOutcome::UpdateAvailable {
+            latest_version,
+            download_url,
+            notes,
+            manifest_url,
+        }) = self.update_result.clone()
+        else {
+            return;
+        };
+        if !self.update_is_installed_copy {
+            self.update_download_state = crate::updater::UpdateDownloadState::PortableAvailable {
+                version: latest_version,
+                download_url,
+                notes,
+            };
+            return;
+        }
+        if let Some(m_url) = manifest_url {
+            self.start_verified_update_download(latest_version, download_url, notes, m_url);
+        }
+    }
+
+    pub fn start_verified_update_download(
+        &mut self,
+        latest_version: String,
+        download_url: String,
+        notes: String,
+        manifest_url: String,
+    ) {
+        if matches!(
+            self.update_download_state,
+            crate::updater::UpdateDownloadState::Downloading { .. }
+        ) {
+            return;
+        }
+        let allow_loopback = crate::updater::resolve_update_feed_url()
+            .as_deref()
+            .is_some_and(crate::updater::is_loopback_feed_url);
+        let init_state = crate::updater::UpdateDownloadState::Downloading {
+            version: latest_version.clone(),
+            downloaded_bytes: 0,
+            total_bytes: 0,
+        };
+        self.update_download_state = init_state.clone();
+        if let Ok(mut g) = self.update_download_slot.lock() {
+            *g = init_state;
+        }
+        let slot = std::sync::Arc::clone(&self.update_download_slot);
+        let updates_dir = self._profile_guard.user_data_folder.join("updates");
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let post_refresh = || unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_UPDATE_DOWNLOAD_UPDATED,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            };
+            post_refresh();
+            let outcome = match crate::updater::fetch_and_verify_manifest_blocking(
+                &manifest_url,
+                &latest_version,
+                allow_loopback,
+            ) {
+                Ok(manifest) => match crate::updater::download_verified_installer_blocking(
+                    &manifest,
+                    &updates_dir,
+                    &slot,
+                ) {
+                    Ok(installer_path) => crate::updater::UpdateDownloadState::ReadyToInstall {
+                        version: latest_version,
+                        installer_path,
+                        download_url,
+                        notes,
+                    },
+                    Err(detail) => crate::updater::UpdateDownloadState::Failed {
+                        version: latest_version,
+                        detail,
+                        download_url,
+                        manifest_url: Some(manifest_url),
+                    },
+                },
+                Err(detail) => crate::updater::UpdateDownloadState::Failed {
+                    version: latest_version,
+                    detail,
+                    download_url,
+                    manifest_url: Some(manifest_url),
+                },
+            };
+            if let Ok(mut g) = slot.lock() {
+                *g = outcome;
+            }
+            post_refresh();
+        });
+    }
+
+    pub fn handle_update_restart_or_retry(&mut self) {
+        match self.update_download_state.clone() {
+            crate::updater::UpdateDownloadState::ReadyToInstall { installer_path, .. } => {
+                self.perform_update_and_restart(&installer_path);
+            }
+            crate::updater::UpdateDownloadState::Failed {
+                version,
+                download_url,
+                manifest_url: Some(m_url),
+                ..
+            } => {
+                let notes = match &self.update_result {
+                    Some(crate::updater::UpdateCheckOutcome::UpdateAvailable { notes, .. }) => {
+                        notes.clone()
+                    }
+                    _ => String::new(),
+                };
+                self.start_verified_update_download(version, download_url, notes, m_url);
+            }
+            _ => {}
+        }
+    }
+
+    fn perform_update_and_restart(&mut self, installer_path: &std::path::Path) {
+        if !self.is_private {
+            let snap = capture_session_from_tabs(&self.tabs);
+            let _ = save_session_atomic(&self._profile_guard.user_data_folder, &snap);
+        }
+        let Ok(exe_path) = std::env::current_exe() else {
+            return;
+        };
+        let explicit_prof = if std::env::args().any(|a| a == "--profile-dir") {
+            Some(self._profile_guard.user_data_folder.as_path())
+        } else {
+            None
+        };
+        if let Err(err) = crate::updater::spawn_installer_handoff_and_relaunch(
+            std::process::id(),
+            installer_path,
+            &exe_path,
+            explicit_prof,
+        ) {
+            self.update_download_state = crate::updater::UpdateDownloadState::Failed {
+                version: crate::updater::CURRENT_APP_VERSION.to_string(),
+                detail: err,
+                download_url: String::new(),
+                manifest_url: None,
+            };
+            self.recompute_layout();
+            return;
+        }
+        self.telemetry.log_event("update_restart_handoff", "");
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
 

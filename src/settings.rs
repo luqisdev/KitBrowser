@@ -182,6 +182,8 @@ pub struct BrowserSettings {
     pub blocker_enabled: bool,
     /// Host/origin exceptions where tracker & ad blocking is disabled.
     pub blocker_exceptions: Vec<String>,
+    /// Automatic background update checks and verified installer downloads (Default: `true`).
+    pub auto_update_enabled: bool,
 }
 
 impl Default for BrowserSettings {
@@ -195,6 +197,7 @@ impl Default for BrowserSettings {
             show_bookmarks_bar: false,
             blocker_enabled: false,
             blocker_exceptions: Vec::new(),
+            auto_update_enabled: true,
         }
     }
 }
@@ -269,6 +272,10 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
             body.push_str(&format!("PREF\tblocker_exceptions\t{joined}\n"));
         }
     }
+    body.push_str(&format!(
+        "PREF\tauto_update_enabled\t{}\n",
+        if settings.auto_update_enabled { 1 } else { 0 }
+    ));
     let checksum = fnv1a_64(body.as_bytes());
     body.push_str(&format!("END\t{checksum:016X}\n"));
     body
@@ -580,6 +587,15 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                     .collect();
                 saw_any_pref = true;
             }
+            "auto_update_enabled" => {
+                let Some(flag) = parse_bool_flag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("invalid_bool_for_auto_update_enabled '{val}'"),
+                    };
+                };
+                parsed.auto_update_enabled = flag;
+                saw_any_pref = true;
+            }
             unknown => {
                 return SettingsLoadOutcome::InvalidOrIncompatible {
                     reason: format!("unsupported_preference_key '{unknown}'"),
@@ -702,6 +718,7 @@ mod tests {
             show_bookmarks_bar: true,
             blocker_enabled: true,
             blocker_exceptions: vec!["example.com".to_string()],
+            auto_update_enabled: false,
         };
         store
             .apply_and_save(&tmp_dir, custom.clone())
@@ -746,6 +763,7 @@ mod tests {
             show_bookmarks_bar: false,
             blocker_enabled: false,
             blocker_exceptions: Vec::new(),
+            auto_update_enabled: true,
         };
         store
             .apply_and_save(&tmp_dir, saved_initial.clone())
@@ -767,6 +785,7 @@ mod tests {
             show_bookmarks_bar: false,
             blocker_enabled: true,
             blocker_exceptions: Vec::new(),
+            auto_update_enabled: false,
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");
