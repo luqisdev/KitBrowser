@@ -602,6 +602,18 @@ pub struct TabGroup {
     pub collapsed: bool,
 }
 
+pub const MAX_RETAINED_AWAKE_TABS: usize = 3;
+pub type WorkspaceId = u64;
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceRecord {
+    pub id: WorkspaceId,
+    pub name: String,
+    pub tabs: Vec<TabRecord>,
+    pub groups: Vec<TabGroup>,
+    pub active_index: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct TabRecord {
     pub id: TabId,
@@ -614,6 +626,7 @@ pub struct TabRecord {
     pub visual_state: TabVisualState,
     pub is_parked: bool,
     pub is_pinned: bool,
+    pub keep_awake: bool,
     pub group_id: Option<TabGroupId>,
     pub last_active_seq: u64,
     pub saved_scroll: Option<SavedScrollPosition>,
@@ -634,6 +647,7 @@ impl TabRecord {
             visual_state: TabVisualState::BlankNewTab,
             is_parked: false,
             is_pinned: false,
+            keep_awake: false,
             group_id: None,
             last_active_seq: 0,
             saved_scroll: None,
@@ -654,6 +668,7 @@ impl TabRecord {
             visual_state: TabVisualState::Settings,
             is_parked: false,
             is_pinned: false,
+            keep_awake: false,
             group_id: None,
             last_active_seq: 0,
             saved_scroll: None,
@@ -1161,6 +1176,55 @@ impl TabManager {
 
     pub fn active_tab_id(&self) -> TabId {
         self.tabs[self.active_index].id
+    }
+
+    pub fn retained_awake_count(&self) -> usize {
+        self.tabs.iter().filter(|t| t.keep_awake).count()
+    }
+
+    pub fn set_keep_awake(&mut self, tab_id: TabId, awake: bool) -> Result<bool, String> {
+        let cur_count = self.retained_awake_count();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return Err("Tab not found.".to_string());
+        };
+        if awake && !tab.keep_awake && cur_count >= MAX_RETAINED_AWAKE_TABS {
+            return Err(format!(
+                "At most {MAX_RETAINED_AWAKE_TABS} background tabs can be kept awake at once."
+            ));
+        }
+        tab.keep_awake = awake;
+        Ok(awake)
+    }
+
+    pub fn snapshot_workspace_state(&self) -> (Vec<TabRecord>, Vec<TabGroup>, usize) {
+        (self.tabs.clone(), self.groups.clone(), self.active_index)
+    }
+
+    pub fn load_workspace_state(
+        &mut self,
+        tabs: Vec<TabRecord>,
+        groups: Vec<TabGroup>,
+        active_index: usize,
+    ) {
+        if tabs.is_empty() {
+            let id = self.next_tab_id;
+            self.next_tab_id += 1;
+            self.tabs = vec![TabRecord::new_blank(id)];
+            self.active_index = 0;
+        } else {
+            self.tabs = tabs;
+            self.active_index = active_index.min(self.tabs.len() - 1);
+            let max_tid = self.tabs.iter().map(|t| t.id).max().unwrap_or(0);
+            if self.next_tab_id <= max_tid {
+                self.next_tab_id = max_tid + 1;
+            }
+        }
+        self.groups = groups;
+        let max_gid = self.groups.iter().map(|g| g.id).max().unwrap_or(0);
+        if self.next_group_id <= max_gid {
+            self.next_group_id = max_gid + 1;
+        }
+        self.bump_epoch();
     }
 
     #[allow(dead_code)]
@@ -1918,5 +1982,29 @@ mod tests {
         assert_eq!(mgr.tabs()[mru[0].0].id, id0);
         assert_eq!(mgr.tabs()[mru[1].0].id, id1);
         assert_eq!(mgr.tabs()[mru[2].0].id, id2);
+    }
+
+    #[test]
+    fn test_keep_awake_limit_and_workspace_state_swap() {
+        let mut mgr = TabManager::new();
+        let id0 = mgr.tabs()[0].id;
+        let id1 = mgr.add_parked_tab("https://example.com/1".into(), "One".into());
+        let id2 = mgr.add_parked_tab("https://example.com/2".into(), "Two".into());
+        let id3 = mgr.add_parked_tab("https://example.com/3".into(), "Three".into());
+
+        assert_eq!(mgr.set_keep_awake(id0, true), Ok(true));
+        assert_eq!(mgr.set_keep_awake(id1, true), Ok(true));
+        assert_eq!(mgr.set_keep_awake(id2, true), Ok(true));
+        assert!(mgr.set_keep_awake(id3, true).is_err());
+        assert_eq!(mgr.retained_awake_count(), 3);
+        assert_eq!(mgr.set_keep_awake(id1, false), Ok(false));
+        assert_eq!(mgr.set_keep_awake(id3, true), Ok(true));
+
+        let (ws1_tabs, ws1_groups, ws1_idx) = mgr.snapshot_workspace_state();
+        mgr.load_workspace_state(Vec::new(), Vec::new(), 0);
+        assert_eq!(mgr.tabs().len(), 1);
+        mgr.load_workspace_state(ws1_tabs, ws1_groups, ws1_idx);
+        assert_eq!(mgr.tabs().len(), 4);
+        assert!(mgr.tabs()[1].is_parked);
     }
 }

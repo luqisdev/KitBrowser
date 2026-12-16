@@ -42,6 +42,16 @@ pub struct SavedTabEntry {
     pub group_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedWorkspace {
+    pub id: u64,
+    pub name: String,
+    pub active_index: usize,
+    pub is_active_workspace: bool,
+    pub groups: Vec<SavedTabGroup>,
+    pub tabs: Vec<SavedTabEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
     pub version: u32,
@@ -49,6 +59,7 @@ pub struct SessionSnapshot {
     pub clean_exit: bool,
     pub groups: Vec<SavedTabGroup>,
     pub tabs: Vec<SavedTabEntry>,
+    pub workspaces: Vec<SavedWorkspace>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +186,65 @@ pub fn capture_session_from_tabs(tabs: &TabManager) -> SessionSnapshot {
         clean_exit: false,
         groups: saved_groups,
         tabs: saved_tabs,
+        workspaces: Vec::new(),
     }
+}
+
+pub fn capture_saved_entries_from_slice(
+    all_tabs: &[crate::tabs::TabRecord],
+    groups: &[crate::tabs::TabGroup],
+    current_active_idx: usize,
+) -> (usize, Vec<SavedTabGroup>, Vec<SavedTabEntry>) {
+    let mut saved_tabs = Vec::new();
+    let mut mapped_active_idx: usize = 0;
+    for (idx, tab) in all_tabs.iter().enumerate() {
+        if saved_tabs.len() >= MAX_SESSION_TABS {
+            break;
+        }
+        let is_post = tab
+            .history
+            .current_entry()
+            .is_some_and(|e| e.non_reconstructible_post);
+        if is_post {
+            continue;
+        }
+        let Some(committed) = tab.committed_url.as_deref() else {
+            continue;
+        };
+        if !is_valid_restorable_http_url(committed) {
+            continue;
+        }
+        let (sx, sy) = tab.saved_scroll_for_url(committed).unwrap_or((0.0, 0.0));
+        let clean_sx = if sx.is_finite() && sx >= 0.0 { sx } else { 0.0 };
+        let clean_sy = if sy.is_finite() && sy >= 0.0 { sy } else { 0.0 };
+        let clean_title = sanitize_unicode_title(&tab.title, committed);
+        if idx <= current_active_idx {
+            mapped_active_idx = saved_tabs.len();
+        }
+        saved_tabs.push(SavedTabEntry {
+            committed_url: committed.trim().to_string(),
+            title: clean_title,
+            scroll_x: clean_sx,
+            scroll_y: clean_sy,
+            safe_to_restore: true,
+            is_pinned: tab.is_pinned,
+            group_id: tab.group_id,
+        });
+    }
+    if !saved_tabs.is_empty() && mapped_active_idx >= saved_tabs.len() {
+        mapped_active_idx = saved_tabs.len() - 1;
+    }
+    let saved_groups = groups
+        .iter()
+        .filter(|g| saved_tabs.iter().any(|t| t.group_id == Some(g.id)))
+        .map(|g| SavedTabGroup {
+            id: g.id,
+            title: sanitize_unicode_title(&g.title, "Group"),
+            color: g.color,
+            collapsed: g.collapsed,
+        })
+        .collect();
+    (mapped_active_idx, saved_groups, saved_tabs)
 }
 
 fn sanitize_unicode_title(raw_title: &str, fallback_url: &str) -> String {
@@ -234,6 +303,45 @@ pub fn serialize_session(snapshot: &SessionSnapshot) -> String {
                 "TAB\t{safe_flag}\t{:.1}\t{:.1}\t{}\t{}\n",
                 tab.scroll_x, tab.scroll_y, tab.committed_url, tab.title
             ));
+        }
+    }
+    for ws in &snapshot.workspaces {
+        let ws_name = sanitize_unicode_title(&ws.name, "Workspace");
+        body.push_str(&format!(
+            "WS\t{}\t{}\t{}\t{}\n",
+            ws.id,
+            if ws.is_active_workspace { 1 } else { 0 },
+            ws.active_index,
+            ws_name
+        ));
+        for g in &ws.groups {
+            let clean_title = sanitize_unicode_title(&g.title, "Group");
+            body.push_str(&format!(
+                "WGROUP\t{}\t{}\t{}\t{}\t{}\n",
+                ws.id,
+                g.id,
+                if g.collapsed { 1 } else { 0 },
+                g.color.as_tag(),
+                clean_title
+            ));
+        }
+        for tab in &ws.tabs {
+            let safe_flag = if tab.safe_to_restore {
+                if tab.is_pinned { 3 } else { 1 }
+            } else {
+                0
+            };
+            if let Some(gid) = tab.group_id {
+                body.push_str(&format!(
+                    "WTAB\t{}\t{safe_flag}\t{:.1}\t{:.1}\t{}\t{}\t{}\n",
+                    ws.id, tab.scroll_x, tab.scroll_y, tab.committed_url, tab.title, gid
+                ));
+            } else {
+                body.push_str(&format!(
+                    "WTAB\t{}\t{safe_flag}\t{:.1}\t{:.1}\t{}\t{}\n",
+                    ws.id, tab.scroll_x, tab.scroll_y, tab.committed_url, tab.title
+                ));
+            }
         }
     }
     let checksum = fnv1a_64(body.as_bytes());
@@ -529,12 +637,110 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
 
     let mut valid_groups = Vec::new();
     let mut valid_tabs = Vec::with_capacity(declared_count);
+    let mut valid_workspaces: Vec<SavedWorkspace> = Vec::new();
     let mut skipped_invalid = 0usize;
     let mut mapped_active_idx = 0usize;
     let mut raw_tab_idx = 0usize;
 
     for line in lines {
         if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("WS\t") {
+            let mut wp = line.split('\t');
+            let (Some(_), Some(id_s), Some(is_act_s), Some(aidx_s), Some(name_s)) =
+                (wp.next(), wp.next(), wp.next(), wp.next(), wp.next())
+            else {
+                continue;
+            };
+            if let (Ok(wid), Ok(aidx)) = (id_s.parse::<u64>(), aidx_s.parse::<usize>())
+                && valid_workspaces.len() < 16
+            {
+                valid_workspaces.push(SavedWorkspace {
+                    id: wid,
+                    name: sanitize_unicode_title(name_s, "Workspace"),
+                    active_index: aidx,
+                    is_active_workspace: is_act_s == "1",
+                    groups: Vec::new(),
+                    tabs: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if line.starts_with("WGROUP\t") {
+            let mut gp = line.split('\t');
+            let (Some(_), Some(ws_s), Some(gid_s), Some(col_s), Some(color_s), Some(title_s)) = (
+                gp.next(),
+                gp.next(),
+                gp.next(),
+                gp.next(),
+                gp.next(),
+                gp.next(),
+            ) else {
+                continue;
+            };
+            if let (Ok(wid), Ok(gid)) = (ws_s.parse::<u64>(), gid_s.parse::<u64>())
+                && let Some(ws) = valid_workspaces.iter_mut().find(|w| w.id == wid)
+            {
+                ws.groups.push(SavedTabGroup {
+                    id: gid,
+                    title: sanitize_unicode_title(title_s, "Group"),
+                    color: crate::tabs::TabGroupColor::from_tag(color_s),
+                    collapsed: col_s == "1",
+                });
+            }
+            continue;
+        }
+        if line.starts_with("WTAB\t") {
+            let mut tp = line.split('\t');
+            let (
+                Some(_),
+                Some(ws_s),
+                Some(safe_s),
+                Some(sx_s),
+                Some(sy_s),
+                Some(url_s),
+                Some(title_s),
+            ) = (
+                tp.next(),
+                tp.next(),
+                tp.next(),
+                tp.next(),
+                tp.next(),
+                tp.next(),
+                tp.next(),
+            )
+            else {
+                continue;
+            };
+            let gid = tp.next().and_then(|s| s.parse::<u64>().ok());
+            if let Ok(wid) = ws_s.parse::<u64>()
+                && (safe_s == "1" || safe_s == "3")
+                && is_valid_restorable_http_url(url_s)
+                && title_s.len() <= MAX_HISTORY_TITLE_BYTES
+                && let Some(ws) = valid_workspaces.iter_mut().find(|w| w.id == wid)
+                && ws.tabs.len() < MAX_SESSION_TABS
+            {
+                let sx = sx_s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                let sy = sy_s
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                ws.tabs.push(SavedTabEntry {
+                    committed_url: url_s.trim().to_string(),
+                    title: sanitize_unicode_title(title_s, url_s),
+                    scroll_x: sx,
+                    scroll_y: sy,
+                    safe_to_restore: true,
+                    is_pinned: safe_s == "3",
+                    group_id: gid,
+                });
+            }
             continue;
         }
         if line.starts_with("GROUP\t") {
@@ -624,7 +830,7 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
         });
     }
 
-    if valid_tabs.is_empty() {
+    if valid_tabs.is_empty() && valid_workspaces.iter().all(|w| w.tabs.is_empty()) {
         return SessionLoadOutcome::EmptySession;
     }
 
@@ -645,6 +851,7 @@ pub fn parse_session_str(content: &str) -> SessionLoadOutcome {
             clean_exit,
             groups: valid_groups,
             tabs: valid_tabs,
+            workspaces: valid_workspaces,
         },
         skipped_invalid_tabs: skipped_invalid,
     }
@@ -674,6 +881,7 @@ mod tests {
             version: SESSION_FORMAT_VERSION,
             active_index: 1,
             clean_exit: false,
+            workspaces: Vec::new(),
             groups: vec![SavedTabGroup {
                 id: 1,
                 title: "Docs".to_string(),
@@ -849,6 +1057,7 @@ mod tests {
                 is_pinned: false,
                 group_id: Some(1),
             }],
+            workspaces: Vec::new(),
         };
         let ser = serialize_session(&snap);
         let SessionLoadOutcome::Loaded { snapshot: rt, .. } = parse_session_str(&ser) else {

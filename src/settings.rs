@@ -184,6 +184,84 @@ pub struct BrowserSettings {
     pub blocker_exceptions: Vec<String>,
     /// Automatic background update checks and verified installer downloads (Default: `true`).
     pub auto_update_enabled: bool,
+    /// User-configured custom search engines with keyword shortcuts (e.g., `yt`, `wiki`).
+    pub custom_engines: Vec<CustomSearchEngine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomSearchEngine {
+    pub name: String,
+    pub keyword: String,
+    pub url_template: String,
+}
+
+pub const MAX_CUSTOM_SEARCH_ENGINES: usize = 32;
+
+pub fn validate_custom_search_engine(
+    name: &str,
+    keyword: &str,
+    url_template: &str,
+) -> Result<CustomSearchEngine, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.len() > 64 {
+        return Err("Name must be 1–64 characters.".to_string());
+    }
+    if clean_name.chars().any(char::is_control) {
+        return Err("Name cannot contain control characters.".to_string());
+    }
+
+    let clean_kw = keyword.trim().to_ascii_lowercase();
+    if clean_kw.is_empty() || clean_kw.len() > 24 {
+        return Err("Shortcut must be 1–24 characters.".to_string());
+    }
+    if !clean_kw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("Shortcut may only use letters, digits, '-' or '_'.".to_string());
+    }
+
+    let clean_tpl = url_template.trim();
+    let lower_tpl = clean_tpl.to_ascii_lowercase();
+    if !(lower_tpl.starts_with("https://") || lower_tpl.starts_with("http://")) {
+        return Err("URL template must start with https:// or http://.".to_string());
+    }
+    if !clean_tpl.contains("{query}") {
+        return Err("URL template must include {query}.".to_string());
+    }
+    if clean_tpl.len() > 512
+        || clean_tpl
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("URL template cannot contain spaces or control characters.".to_string());
+    }
+
+    Ok(CustomSearchEngine {
+        name: clean_name.to_string(),
+        keyword: clean_kw,
+        url_template: clean_tpl.to_string(),
+    })
+}
+
+fn encode_custom_engine_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            ';' => out.push_str("%3B"),
+            '\t' | '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn decode_custom_engine_field(s: &str) -> String {
+    s.replace("%3B", ";")
+        .replace("%7C", "|")
+        .replace("%25", "%")
 }
 
 impl Default for BrowserSettings {
@@ -198,6 +276,7 @@ impl Default for BrowserSettings {
             blocker_enabled: false,
             blocker_exceptions: Vec::new(),
             auto_update_enabled: true,
+            custom_engines: Vec::new(),
         }
     }
 }
@@ -276,6 +355,25 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
         "PREF\tauto_update_enabled\t{}\n",
         if settings.auto_update_enabled { 1 } else { 0 }
     ));
+    if !settings.custom_engines.is_empty() {
+        let joined = settings
+            .custom_engines
+            .iter()
+            .take(MAX_CUSTOM_SEARCH_ENGINES)
+            .map(|e| {
+                format!(
+                    "{}|{}|{}",
+                    encode_custom_engine_field(&e.name),
+                    encode_custom_engine_field(&e.keyword),
+                    encode_custom_engine_field(&e.url_template)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        if !joined.is_empty() {
+            body.push_str(&format!("PREF\tcustom_engines\t{joined}\n"));
+        }
+    }
     let checksum = fnv1a_64(body.as_bytes());
     body.push_str(&format!("END\t{checksum:016X}\n"));
     body
@@ -596,6 +694,27 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                 parsed.auto_update_enabled = flag;
                 saw_any_pref = true;
             }
+            "custom_engines" => {
+                let mut loaded_engines = Vec::new();
+                for item in val
+                    .split(';')
+                    .filter(|s| !s.trim().is_empty())
+                    .take(MAX_CUSTOM_SEARCH_ENGINES)
+                {
+                    let mut cols = item.splitn(3, '|');
+                    if let (Some(n), Some(k), Some(t)) = (cols.next(), cols.next(), cols.next())
+                        && let Ok(valid) = validate_custom_search_engine(
+                            &decode_custom_engine_field(n),
+                            &decode_custom_engine_field(k),
+                            &decode_custom_engine_field(t),
+                        )
+                    {
+                        loaded_engines.push(valid);
+                    }
+                }
+                parsed.custom_engines = loaded_engines;
+                saw_any_pref = true;
+            }
             unknown => {
                 return SettingsLoadOutcome::InvalidOrIncompatible {
                     reason: format!("unsupported_preference_key '{unknown}'"),
@@ -719,6 +838,7 @@ mod tests {
             blocker_enabled: true,
             blocker_exceptions: vec!["example.com".to_string()],
             auto_update_enabled: false,
+            custom_engines: Vec::new(),
         };
         store
             .apply_and_save(&tmp_dir, custom.clone())
@@ -764,6 +884,7 @@ mod tests {
             blocker_enabled: false,
             blocker_exceptions: Vec::new(),
             auto_update_enabled: true,
+            custom_engines: Vec::new(),
         };
         store
             .apply_and_save(&tmp_dir, saved_initial.clone())
@@ -786,6 +907,7 @@ mod tests {
             blocker_enabled: true,
             blocker_exceptions: Vec::new(),
             auto_update_enabled: false,
+            custom_engines: Vec::new(),
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");
@@ -841,6 +963,58 @@ mod tests {
                 assert_eq!(s.animations, AnimationMode::System);
             }
             other => panic!("expected legacy settings to load cleanly, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_custom_search_engines_validation_and_roundtrip() {
+        assert!(
+            validate_custom_search_engine(
+                "",
+                "yt",
+                "https://youtube.com/results?search_query={query}"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_search_engine(
+                "YouTube",
+                "y t",
+                "https://youtube.com/results?search_query={query}"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_search_engine("YouTube", "yt", "javascript:alert('{query}')").is_err()
+        );
+        assert!(
+            validate_custom_search_engine("YouTube", "yt", "https://youtube.com/results").is_err()
+        );
+
+        let yt = validate_custom_search_engine(
+            "YouTube",
+            "YT",
+            "https://www.youtube.com/results?search_query={query}",
+        )
+        .unwrap();
+        assert_eq!(yt.keyword, "yt");
+        let wiki = validate_custom_search_engine(
+            "Wikipedia",
+            "wiki",
+            "https://en.wikipedia.org/w/index.php?search={query}",
+        )
+        .unwrap();
+
+        let s = BrowserSettings {
+            custom_engines: vec![yt.clone(), wiki.clone()],
+            ..BrowserSettings::default()
+        };
+        let serialized = serialize_settings(&s);
+        match parse_settings_str(&serialized) {
+            SettingsLoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.custom_engines, vec![yt, wiki]);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
         }
     }
 }

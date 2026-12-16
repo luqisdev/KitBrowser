@@ -3,7 +3,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+    COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
     COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     ICoreWebView2Deferral, ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
 };
@@ -73,7 +74,10 @@ use crate::settings::{
 };
 use crate::shortcuts::NewTabShortcutsStore;
 use crate::tabs::{MAX_TAB_HISTORY_ENTRIES, TabId, TabManager, TabVisualState};
-use crate::url::{NavigationAction, classify_user_input_with_engine, fallback_title_for_url};
+use crate::url::{
+    NavigationAction, classify_user_input_with_engine, classify_user_input_with_engines,
+    fallback_title_for_url,
+};
 use crate::webview::{EventSink, WebViewEvent, WebViewHost, format_download_interrupt_reason};
 
 // Custom message posted when a WebView2 async event arrives or first frame is ready.
@@ -130,7 +134,7 @@ const ANIM_SETTINGS_CONTENT_MS: f32 = 200.0;
 const ANIM_CONTROL_HOVER_MS: f32 = 120.0;
 
 const SETTINGS_FOCUS_ITEM_COUNT: usize = 6;
-const BROWSER_MENU_ITEM_COUNT: usize = 4;
+const BROWSER_MENU_ITEM_COUNT: usize = 5;
 
 const SESSION_SAVE_DEBOUNCE_MS: u32 = 350;
 const BROWSING_HISTORY_SAVE_DEBOUNCE_MS: u32 = 450;
@@ -262,6 +266,7 @@ enum HitTarget {
     Tab(TabId),
     TabClose(TabId),
     TabGroupChip(crate::tabs::TabGroupId),
+    WorkspaceButton,
     TabOverflowPrevButton,
     TabOverflowNextButton,
     NewTabButton,
@@ -319,6 +324,7 @@ enum HitTarget {
     DownloadsLifecycleKeepButton,
     DownloadsLifecycleCancelAndProceedButton,
     DownloadRowCancel(u64),
+    DownloadRowPauseResume(u64),
     DownloadRowOpenFile(usize),
     DownloadRowShowInFolder(usize),
     DownloadRowRemove(usize),
@@ -349,6 +355,14 @@ enum HitTarget {
     SettingsCheckUpdatesButton,
     SettingsOpenUpdateUrlButton,
     SettingsUpdateRestartOrRetryButton,
+    SettingsAddCustomEngineButton,
+    SettingsEditCustomEngineButton(usize),
+    SettingsRemoveCustomEngineButton(usize),
+    SettingsNetworkVpnButton,
+    SettingsNetworkDnsButton,
+    MemoryPanelCloseButton,
+    MemoryRowSwitch(TabId),
+    MemoryRowToggleAwake(TabId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,6 +436,7 @@ struct LayoutMetrics {
     dpi: u32,
     client_rect: RECT,
     tab_strip_rect: RECT,
+    workspace_btn_rect: RECT,
     nav_bar_rect: RECT,
     bookmarks_bar_rect: RECT,
     bookmarks_bar_items: Vec<(usize, RECT)>,
@@ -435,6 +450,9 @@ struct LayoutMetrics {
     history_panel_rect: RECT,
     downloads_panel_rect: RECT,
     settings_panel_rect: RECT,
+    memory_panel_rect: RECT,
+    memory_panel_close_rect: RECT,
+    memory_panel_row_rects: Vec<(TabId, RECT, RECT)>,
     content_rect: RECT,
     tab_rects: Vec<VisibleTabRects>,
     tab_group_chips: Vec<(crate::tabs::TabGroupId, RECT)>,
@@ -491,7 +509,7 @@ struct LayoutMetrics {
     st_panel_close_btn_rect: RECT,
     st_sidebar_rect: RECT,
     st_main_pane_rect: RECT,
-    st_cat_rects: [RECT; 7],
+    st_cat_rects: [RECT; 8],
     st_priv_chk_history_rect: RECT,
     st_priv_chk_cookies_rect: RECT,
     st_priv_chk_cache_rect: RECT,
@@ -520,6 +538,10 @@ struct LayoutMetrics {
     st_engine_ddg_btn_rect: RECT,
     st_engine_google_btn_rect: RECT,
     st_engine_bing_btn_rect: RECT,
+    st_custom_engines_add_rect: RECT,
+    st_custom_engine_row_rects: Vec<(usize, RECT, RECT, RECT)>,
+    st_network_vpn_btn_rect: RECT,
+    st_network_dns_btn_rect: RECT,
     st_row_offer_restore_rect: RECT,
     st_offer_restore_toggle_btn_rect: RECT,
     st_row_ask_download_rect: RECT,
@@ -816,6 +838,15 @@ pub struct BrowserApp {
     phase13_ui_verify_stage_ticks: usize,
     pending_nav_timeout: Option<(TabId, u64)>,
     last_download_handoff: Option<(TabId, u64)>,
+    workspaces: Vec<crate::tabs::WorkspaceRecord>,
+    active_workspace_idx: usize,
+    next_workspace_id: crate::tabs::WorkspaceId,
+    memory_panel_open: bool,
+    memory_panel_selected: usize,
+    memory_panel_scroll: usize,
+    memory_host_pws_kb: u64,
+    memory_wv2_pws_kb: u64,
+    memory_wv2_proc_count: usize,
     _profile_guard: ProfileGuard,
 }
 
@@ -1268,6 +1299,21 @@ impl BrowserApp {
             phase13_ui_verify_stage_ticks: 0,
             pending_nav_timeout: None,
             last_download_handoff: None,
+            workspaces: vec![crate::tabs::WorkspaceRecord {
+                id: 1,
+                name: "Main".to_string(),
+                tabs: Vec::new(),
+                groups: Vec::new(),
+                active_index: 0,
+            }],
+            active_workspace_idx: 0,
+            next_workspace_id: 2,
+            memory_panel_open: false,
+            memory_panel_selected: 0,
+            memory_panel_scroll: 0,
+            memory_host_pws_kb: 0,
+            memory_wv2_pws_kb: 0,
+            memory_wv2_proc_count: 0,
             _profile_guard: profile_guard,
         });
         app_box
@@ -2145,6 +2191,56 @@ impl BrowserApp {
         } else {
             RECT::default()
         };
+        self.layout.memory_panel_rect = if self.memory_panel_open {
+            fp_rect
+        } else {
+            RECT::default()
+        };
+        self.layout.memory_panel_row_rects.clear();
+        self.layout.memory_panel_close_rect = RECT::default();
+        if self.memory_panel_open {
+            let hdr_h = self.layout.scale(42);
+            let close_sz = self.layout.scale(26);
+            self.layout.memory_panel_close_rect = RECT {
+                left: fp_rect.right - self.layout.scale(10) - close_sz,
+                top: fp_rect.top + (hdr_h - close_sz) / 2,
+                right: fp_rect.right - self.layout.scale(10),
+                bottom: fp_rect.top + (hdr_h - close_sz) / 2 + close_sz,
+            };
+            let list_top = fp_rect.top + self.layout.scale(120);
+            let row_h = self.layout.scale(38);
+            let row_gap = self.layout.scale(4);
+            let btn_w = self.layout.scale(78);
+            let btn_h = self.layout.scale(24);
+            let max_rows = ((fp_rect.bottom - list_top - self.layout.scale(10)) / (row_h + row_gap))
+                .max(1) as usize;
+            for (vi, tab) in self
+                .tabs
+                .tabs()
+                .iter()
+                .skip(self.memory_panel_scroll)
+                .take(max_rows)
+                .enumerate()
+            {
+                let ry = list_top + (vi as i32) * (row_h + row_gap);
+                let row_rc = RECT {
+                    left: fp_rect.left + self.layout.scale(10),
+                    top: ry,
+                    right: fp_rect.right - self.layout.scale(10),
+                    bottom: ry + row_h,
+                };
+                let btn_y = ry + (row_h - btn_h) / 2;
+                let btn_rc = RECT {
+                    left: row_rc.right - self.layout.scale(8) - btn_w,
+                    top: btn_y,
+                    right: row_rc.right - self.layout.scale(8),
+                    bottom: btn_y + btn_h,
+                };
+                self.layout
+                    .memory_panel_row_rects
+                    .push((tab.id, row_rc, btn_rc));
+            }
+        }
         let st_panel_top = panel_top + panel_h + hx_panel_h + dl_panel_h;
         self.layout.settings_panel_rect = RECT {
             left: 0,
@@ -2232,7 +2328,7 @@ impl BrowserApp {
             self.layout.find_close_btn_rect = RECT::default();
         }
 
-        // Compute modern tab strip geometry with readable tab widths, group chips, stable TabIds, and overflow controls
+        // Compute modern tab strip geometry with workspace pill, readable tab widths, group chips, stable TabIds, and overflow controls
         let pad_x = self.layout.scale(8);
         let tab_top = self.layout.scale(5);
         let tab_bottom = tab_h;
@@ -2240,6 +2336,22 @@ impl BrowserApp {
         let nb_top = tab_top + ((tab_bottom - tab_top) - new_btn_size) / 2;
         let tab_gap = self.layout.scale(4);
         let active_idx = self.tabs.active_index();
+
+        let ws_name = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .map(|w| w.name.as_str())
+            .unwrap_or("Main");
+        let ws_chars = ws_name.chars().count().clamp(3, 12) as i32;
+        let ws_btn_w = (self.layout.scale(30) + ws_chars * self.layout.scale(6))
+            .clamp(self.layout.scale(62), self.layout.scale(116));
+        self.layout.workspace_btn_rect = RECT {
+            left: pad_x,
+            top: nb_top,
+            right: pad_x + ws_btn_w,
+            bottom: nb_top + new_btn_size,
+        };
+        let tabs_start_x = self.layout.workspace_btn_rect.right + self.layout.scale(6);
 
         // Collect visible tabs (skip non-active tabs inside collapsed groups without waking parked tabs)
         let visible_tab_indices: Vec<usize> = self
@@ -2285,7 +2397,8 @@ impl BrowserApp {
         let max_tab_w = self.layout.scale(208);
         let pref_min_tab_w = self.layout.scale(116);
         let non_overflow_avail =
-            (width - pad_x * 2 - new_btn_size - self.layout.scale(6)).max(self.layout.scale(64));
+            (width - tabs_start_x - pad_x - new_btn_size - self.layout.scale(6))
+                .max(self.layout.scale(64));
         let non_overflow_tabs_avail =
             (non_overflow_avail - total_chip_w).max(self.layout.scale(64));
 
@@ -2312,7 +2425,7 @@ impl BrowserApp {
                 max_tab_w.min(non_overflow_tabs_avail),
             );
 
-            let mut cursor_x = pad_x;
+            let mut cursor_x = tabs_start_x;
             for (idx, tab) in self.tabs.tabs().iter().enumerate() {
                 if let Some(&(_, _, cw)) = group_chips_needed
                     .iter()
@@ -2408,8 +2521,8 @@ impl BrowserApp {
 
             let tabs_right_limit = (self.layout.tab_overflow_prev_btn_rect.left
                 - self.layout.scale(6))
-            .max(pad_x + 56);
-            let overflow_avail = (tabs_right_limit - pad_x).max(56);
+            .max(tabs_start_x + 56);
+            let overflow_avail = (tabs_right_limit - tabs_start_x).max(56);
             let vis_cap = (((overflow_avail + tab_gap) / (pref_min_tab_w + tab_gap)).max(1)
                 as usize)
                 .min(total_tabs);
@@ -2425,7 +2538,7 @@ impl BrowserApp {
             let tab_w = raw_tab_w.clamp(48, max_tab_w.min(overflow_avail));
 
             let scroll_shift = self.animated_tab_scroll_shift_px(tab_w + tab_gap);
-            let mut cursor_x = pad_x + scroll_shift;
+            let mut cursor_x = tabs_start_x + scroll_shift;
             for &idx in visible_tab_indices
                 .iter()
                 .skip(self.tab_strip_scroll_offset)
@@ -3175,10 +3288,13 @@ impl BrowserApp {
                     right: pri_r,
                     bottom: act_y + act_h,
                 };
-                let open_btn_rect = if entry.status == DownloadStatus::Completed
-                    && entry.completed_file_exists_on_disk()
+                let open_btn_rect = if (entry.status == DownloadStatus::Completed
+                    && entry.completed_file_exists_on_disk())
+                    || (entry.download_id != 0
+                        && (entry.status == DownloadStatus::InProgress
+                            || (entry.status == DownloadStatus::Paused && entry.can_resume)))
                 {
-                    let open_w = self.layout.scale(52);
+                    let open_w = self.layout.scale(56);
                     let open_r = primary_btn_rect.left - self.layout.scale(4);
                     RECT {
                         left: open_r - open_w,
@@ -3235,9 +3351,9 @@ impl BrowserApp {
                 let usable_w =
                     (self.layout.st_sidebar_rect.right - self.layout.st_sidebar_rect.left).max(160);
                 let gap = self.layout.scale(5);
-                let pill_w = ((usable_w - gap * 6) / 7).max(32);
+                let pill_w = ((usable_w - gap * 7) / 8).max(28);
                 let mut cx = self.layout.st_sidebar_rect.left;
-                for i in 0..7 {
+                for i in 0..8 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: cx,
                         top: cat_top,
@@ -3264,7 +3380,7 @@ impl BrowserApp {
                 let cat_h = self.layout.scale(34);
                 let cat_gap = self.layout.scale(6);
                 let mut cy = self.layout.st_sidebar_rect.top + self.layout.scale(42);
-                for i in 0..7 {
+                for i in 0..8 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: self.layout.st_sidebar_rect.left,
                         top: cy,
@@ -3366,7 +3482,12 @@ impl BrowserApp {
                 total_h += sec_h + row_h + row_gap;
             }
             if show_engine {
-                total_h += sec_h + row_h + row_gap;
+                let custom_cnt = self.settings.effective().custom_engines.len() as i32;
+                total_h += sec_h
+                    + row_h
+                    + row_gap
+                    + self.layout.scale(56)
+                    + custom_cnt * self.layout.scale(44);
             }
             if show_download {
                 total_h += sec_h + row_h + row_gap;
@@ -3384,6 +3505,9 @@ impl BrowserApp {
             if !searching && self.settings_selected_category == 6 {
                 // 3 group headers + 18 compact shortcut rows
                 total_h += sec_h * 3 + self.layout.scale(26) * 18 + self.layout.scale(24);
+            }
+            if !searching && self.settings_selected_category == 7 {
+                total_h += sec_h + row_h * 2 + row_gap * 2;
             }
             let view_h = (list_bottom - list_top).max(60);
             self.layout.st_max_scroll = (total_h - view_h).max(0);
@@ -3556,11 +3680,54 @@ impl BrowserApp {
                     bottom: ctl_y + ctl_h,
                 };
                 cur_y += row_h + row_gap;
+
+                // Custom search engines & keyword shortcuts
+                cur_y += self.layout.scale(8);
+                let add_w = self.layout.scale(118);
+                let add_h = self.layout.scale(28);
+                self.layout.st_custom_engines_add_rect = RECT {
+                    left: mp.right - add_w - self.layout.scale(4),
+                    top: cur_y,
+                    right: mp.right - self.layout.scale(4),
+                    bottom: cur_y + add_h,
+                };
+                cur_y += add_h + self.layout.scale(8);
+                self.layout.st_custom_engine_row_rects.clear();
+                let eng_row_h = self.layout.scale(38);
+                let btn_w = self.layout.scale(58);
+                let btn_h = self.layout.scale(24);
+                for (ei, _) in self.settings.effective().custom_engines.iter().enumerate() {
+                    let r_rc = RECT {
+                        left: mp.left,
+                        top: cur_y,
+                        right: mp.right,
+                        bottom: cur_y + eng_row_h,
+                    };
+                    let by = cur_y + (eng_row_h - btn_h) / 2;
+                    let rem_rc = RECT {
+                        left: r_rc.right - self.layout.scale(6) - btn_w,
+                        top: by,
+                        right: r_rc.right - self.layout.scale(6),
+                        bottom: by + btn_h,
+                    };
+                    let edit_rc = RECT {
+                        left: rem_rc.left - self.layout.scale(6) - btn_w,
+                        top: by,
+                        right: rem_rc.left - self.layout.scale(6),
+                        bottom: by + btn_h,
+                    };
+                    self.layout
+                        .st_custom_engine_row_rects
+                        .push((ei, r_rc, edit_rc, rem_rc));
+                    cur_y += eng_row_h + self.layout.scale(6);
+                }
             } else {
                 self.layout.st_row_search_engine_rect = RECT::default();
                 self.layout.st_engine_ddg_btn_rect = RECT::default();
                 self.layout.st_engine_google_btn_rect = RECT::default();
                 self.layout.st_engine_bing_btn_rect = RECT::default();
+                self.layout.st_custom_engines_add_rect = RECT::default();
+                self.layout.st_custom_engine_row_rects.clear();
             }
 
             if show_download {
@@ -3733,6 +3900,28 @@ impl BrowserApp {
                 self.layout.st_about_open_update_rect = RECT::default();
             }
 
+            if !searching && self.settings_selected_category == 7 {
+                let ny = list_top - scroll + self.settings_content_slide_px() + sec_h;
+                let btn_w = self.layout.scale(196);
+                let btn_h = self.layout.scale(30);
+                self.layout.st_network_vpn_btn_rect = RECT {
+                    left: mp.right - btn_w - self.layout.scale(8),
+                    top: ny + (row_h - btn_h) / 2,
+                    right: mp.right - self.layout.scale(8),
+                    bottom: ny + (row_h - btn_h) / 2 + btn_h,
+                };
+                let ny2 = ny + row_h + row_gap;
+                self.layout.st_network_dns_btn_rect = RECT {
+                    left: mp.right - btn_w - self.layout.scale(8),
+                    top: ny2 + (row_h - btn_h) / 2,
+                    right: mp.right - self.layout.scale(8),
+                    bottom: ny2 + (row_h - btn_h) / 2 + btn_h,
+                };
+            } else {
+                self.layout.st_network_vpn_btn_rect = RECT::default();
+                self.layout.st_network_dns_btn_rect = RECT::default();
+            }
+
             if searching && !show_appearance && !show_startup && !show_engine && !show_download {
                 let clear_btn_w = self.layout.scale(136);
                 let clear_btn_h = self.layout.scale(32);
@@ -3750,7 +3939,7 @@ impl BrowserApp {
             self.layout.st_panel_close_btn_rect = RECT::default();
             self.layout.st_sidebar_rect = RECT::default();
             self.layout.st_main_pane_rect = RECT::default();
-            self.layout.st_cat_rects = [RECT::default(); 7];
+            self.layout.st_cat_rects = [RECT::default(); 8];
             self.layout.st_row_theme_rect = RECT::default();
             self.layout.st_theme_graphite_btn_rect = RECT::default();
             self.layout.st_theme_midnight_btn_rect = RECT::default();
@@ -4358,8 +4547,13 @@ impl BrowserApp {
     }
 
     pub fn submit_input(&mut self, raw: &str, prefer_search: bool) {
-        let active_engine = self.settings.effective().search_engine;
-        let action = classify_user_input_with_engine(raw, prefer_search, active_engine);
+        let eff = self.settings.effective();
+        let action = classify_user_input_with_engines(
+            raw,
+            prefer_search,
+            eff.search_engine,
+            &eff.custom_engines,
+        );
         if matches!(
             action,
             NavigationAction::BlankNewTab | NavigationAction::RejectedScheme(_)
@@ -4376,6 +4570,7 @@ impl BrowserApp {
                 self.cancel_nav_stall_timeout();
                 // Park/close active WebView2 controller and return tab to blank state.
                 // Release the environment whenever no loaded page remains active.
+                self.webview_host.close_all_retained_controllers();
                 self.webview_host.close_active_controller(true);
                 self.telemetry.log_event(
                     "webview_references_released",
@@ -4403,6 +4598,7 @@ impl BrowserApp {
             }
             NavigationAction::RejectedScheme(scheme) => {
                 self.cancel_nav_stall_timeout();
+                self.webview_host.close_all_retained_controllers();
                 self.webview_host.close_active_controller(true);
                 self.tabs.active_tab_mut().set_error(format!(
                     "Blocked unsafe or unsupported URI scheme '{scheme}:'. Only HTTP and HTTPS addresses or search queries are permitted."
@@ -4432,6 +4628,35 @@ impl BrowserApp {
         }
     }
 
+    fn capture_full_session_snapshot(&mut self) -> SessionSnapshot {
+        self.sync_active_workspace_record();
+        let mut snapshot = capture_session_from_tabs(&self.tabs);
+        if self.workspaces.len() > 1 || self.workspaces.first().is_some_and(|w| w.name != "Main") {
+            snapshot.workspaces = self
+                .workspaces
+                .iter()
+                .enumerate()
+                .map(|(idx, ws)| {
+                    let (active_index, groups, tabs) =
+                        crate::session::capture_saved_entries_from_slice(
+                            &ws.tabs,
+                            &ws.groups,
+                            ws.active_index,
+                        );
+                    crate::session::SavedWorkspace {
+                        id: ws.id,
+                        name: ws.name.clone(),
+                        active_index,
+                        is_active_workspace: idx == self.active_workspace_idx,
+                        groups,
+                        tabs,
+                    }
+                })
+                .collect();
+        }
+        snapshot
+    }
+
     pub fn flush_session_save_now(&mut self, reason: &str) {
         if !self.hwnd.is_invalid() {
             unsafe {
@@ -4443,7 +4668,7 @@ impl BrowserApp {
             return;
         }
         self.session_dirty = false;
-        let snapshot = capture_session_from_tabs(&self.tabs);
+        let snapshot = self.capture_full_session_snapshot();
         let tab_count = snapshot.tabs.len();
         let active_idx = snapshot.active_index;
         match save_session_atomic(&self._profile_guard.user_data_folder, &snapshot) {
@@ -4477,7 +4702,79 @@ impl BrowserApp {
         if snapshot.tabs.is_empty() {
             return false;
         }
+        self.webview_host.close_all_retained_controllers();
+        self.webview_host.close_all_retained_controllers();
         self.webview_host.close_active_controller(true);
+        if !snapshot.workspaces.is_empty() {
+            let mut restored_workspaces = Vec::with_capacity(snapshot.workspaces.len());
+            let mut next_tid = 1u64;
+            let mut next_wid = 1u64;
+            let mut active_ws_idx = 0usize;
+            for (wi, sw) in snapshot.workspaces.iter().enumerate() {
+                if sw.is_active_workspace {
+                    active_ws_idx = wi;
+                }
+                next_wid = next_wid.max(sw.id + 1);
+                let mut tabs = Vec::with_capacity(sw.tabs.len());
+                for st in &sw.tabs {
+                    let mut rec = crate::tabs::TabRecord::new_blank(next_tid);
+                    rec.update_committed_url(st.committed_url.clone());
+                    rec.address_draft = st.committed_url.clone();
+                    rec.title = st.title.clone();
+                    rec.is_parked = true;
+                    rec.is_pinned = st.is_pinned;
+                    rec.group_id = st.group_id;
+                    rec.saved_scroll = Some(crate::tabs::SavedScrollPosition {
+                        committed_url: st.committed_url.clone(),
+                        scroll_x: st.scroll_x,
+                        scroll_y: st.scroll_y,
+                    });
+                    tabs.push(rec);
+                    next_tid += 1;
+                }
+                let groups: Vec<crate::tabs::TabGroup> = sw
+                    .groups
+                    .iter()
+                    .map(|g| crate::tabs::TabGroup {
+                        id: g.id,
+                        title: g.title.clone(),
+                        color: g.color,
+                        collapsed: g.collapsed,
+                    })
+                    .collect();
+                restored_workspaces.push(crate::tabs::WorkspaceRecord {
+                    id: sw.id,
+                    name: sw.name.clone(),
+                    tabs,
+                    groups,
+                    active_index: sw.active_index,
+                });
+            }
+            self.workspaces = restored_workspaces;
+            self.active_workspace_idx = active_ws_idx.min(self.workspaces.len().saturating_sub(1));
+            self.next_workspace_id = self.next_workspace_id.max(next_wid);
+            let active_ws = &self.workspaces[self.active_workspace_idx];
+            self.tabs.load_workspace_state(
+                active_ws.tabs.clone(),
+                active_ws.groups.clone(),
+                active_ws.active_index,
+            );
+            let restored_count: usize = self.workspaces.iter().map(|w| w.tabs.len()).sum();
+            self.ensure_active_tab_visible_in_strip();
+            self.sync_controls_with_active_tab(false);
+            self.schedule_session_save();
+            let has_live = self.webview_host.live_controller().is_some();
+            self.telemetry.log_event(
+                "session_restored_lazy",
+                &format!(
+                    "\"restored_tabs\":{restored_count},\"workspaces\":{},\"active_index\":{},\"all_parked\":{},\"has_live_controller\":{has_live}",
+                    self.workspaces.len(),
+                    self.tabs.active_index(),
+                    self.tabs.tabs().iter().all(|t| t.is_parked)
+                ),
+            );
+            return true;
+        }
         let entries: Vec<(String, String, f64, f64, bool)> = snapshot
             .tabs
             .iter()
@@ -4507,6 +4804,16 @@ impl BrowserApp {
         let active_idx = snapshot.active_index;
         self.tabs.restore_parked_session_tabs(&entries, active_idx);
         self.tabs.restore_groups(&restored_groups, &tab_group_ids);
+        let (ws_tabs, ws_groups, ws_active) = self.tabs.snapshot_workspace_state();
+        self.workspaces = vec![crate::tabs::WorkspaceRecord {
+            id: 1,
+            name: "Main".to_string(),
+            tabs: ws_tabs,
+            groups: ws_groups,
+            active_index: ws_active,
+        }];
+        self.active_workspace_idx = 0;
+        self.next_workspace_id = self.next_workspace_id.max(2);
         self.ensure_active_tab_visible_in_strip();
         self.sync_controls_with_active_tab(false);
         self.schedule_session_save();
@@ -5399,6 +5706,7 @@ impl BrowserApp {
             self.downloads_panel_open = false;
             self.dl_save_as_focused = false;
         }
+        self.memory_panel_open = false;
         if self.is_settings_tab_active() {
             self.settings_panel_open = false;
         }
@@ -5824,6 +6132,7 @@ impl BrowserApp {
             self.downloads_panel_open = false;
             self.dl_save_as_focused = false;
         }
+        self.memory_panel_open = false;
         if self.is_settings_tab_active() {
             self.settings_panel_open = false;
         }
@@ -6302,6 +6611,7 @@ impl BrowserApp {
             self.settings_panel_open = false;
         }
         self.downloads_panel_open = true;
+        self.memory_panel_open = false;
         self.download_unread_completed = 0;
         let len = self.downloads.len();
         if self.downloads_selected_row >= len {
@@ -6818,6 +7128,7 @@ impl BrowserApp {
             1 => self.open_history_panel(),
             2 => self.open_downloads_panel(),
             3 => self.open_settings_panel(),
+            4 => self.open_memory_panel(),
             _ => return false,
         }
         true
@@ -8319,12 +8630,15 @@ impl BrowserApp {
         bytes_received: u64,
         total_bytes: Option<u64>,
         result_file_path: String,
+        can_resume: bool,
     ) {
         let status = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED.0 {
             DownloadStatus::Completed
         } else if state == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED.0 {
             if interrupt_reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED.0 {
                 DownloadStatus::Canceled
+            } else if interrupt_reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED.0 {
+                DownloadStatus::Paused
             } else {
                 DownloadStatus::Interrupted
             }
@@ -8334,12 +8648,17 @@ impl BrowserApp {
             DownloadStatus::Interrupted
         };
 
-        let reason_str =
-            if status == DownloadStatus::Completed || status == DownloadStatus::InProgress {
-                ""
-            } else {
-                format_download_interrupt_reason(interrupt_reason)
-            };
+        let reason_str = if status == DownloadStatus::Completed
+            || status == DownloadStatus::InProgress
+            || status == DownloadStatus::Paused
+        {
+            ""
+        } else {
+            format_download_interrupt_reason(interrupt_reason)
+        };
+
+        self.downloads
+            .update_download_can_resume(download_id, can_resume);
 
         if !result_file_path.is_empty()
             && let Some(idx) = self.downloads.find_index_by_download_id(download_id)
@@ -8357,6 +8676,7 @@ impl BrowserApp {
             .update_state(download_id, status, bytes_received, total_bytes, reason_str);
 
         if !status.is_active() {
+            self.webview_host.remove_download_operation(download_id);
             if status == DownloadStatus::Completed && !self.downloads_panel_open {
                 self.download_unread_completed = self.download_unread_completed.saturating_add(1);
                 self.recompute_layout();
@@ -8452,7 +8772,55 @@ impl BrowserApp {
         true
     }
 
+    pub fn toggle_pause_resume_download(&mut self, download_id: u64) -> bool {
+        let Some(idx) = self.downloads.find_index_by_download_id(download_id) else {
+            return false;
+        };
+        let status = self.downloads.entries()[idx].status;
+        if status == DownloadStatus::InProgress {
+            match self.webview_host.pause_download(download_id) {
+                Ok(()) => {
+                    self.downloads_status_message = Some(("Download paused.".to_string(), false));
+                    self.telemetry
+                        .log_event("download_paused", &format!("\"download_id\":{download_id}"));
+                }
+                Err(err) => {
+                    self.downloads_status_message = Some((err, true));
+                }
+            }
+            self.recompute_layout();
+            self.sync_library_panel_popup();
+            return true;
+        }
+        if status == DownloadStatus::Paused {
+            match self.webview_host.resume_download(download_id) {
+                Ok(true) => {
+                    self.downloads_status_message =
+                        Some(("Resuming download...".to_string(), false));
+                    self.telemetry.log_event(
+                        "download_resumed",
+                        &format!("\"download_id\":{download_id}"),
+                    );
+                }
+                Ok(false) => {
+                    self.downloads_status_message = Some((
+                        "This download cannot be resumed by the server.".to_string(),
+                        true,
+                    ));
+                }
+                Err(err) => {
+                    self.downloads_status_message = Some((err, true));
+                }
+            }
+            self.recompute_layout();
+            self.sync_library_panel_popup();
+            return true;
+        }
+        false
+    }
+
     pub fn cancel_download_by_id(&mut self, download_id: u64) -> bool {
+        self.webview_host.remove_download_operation(download_id);
         if self.downloads_prompt_download_id == Some(download_id) {
             return self.cancel_save_as_prompt();
         }
@@ -8926,16 +9294,18 @@ impl BrowserApp {
             .any(|t| t.id != excluded_id && (t.committed_url.is_some() || t.pending_url.is_some()))
     }
 
-    /// Parks the currently active tab if it has a live controller, saving its last committed URL & title,
-    /// unregistering handlers, and closing the controller.
+    /// Parks the currently active tab if it has a live controller, or retains it hidden if `keep_awake` is set.
     fn park_outgoing_active_tab(&mut self, release_env_if_no_pages: bool) {
         self.cancel_pending_scroll_restore("outgoing_tab_parked");
         self.invalidate_active_find_for_navigation_or_switch("outgoing_tab_parked");
         self.cancel_nav_stall_timeout();
-        self.mark_active_downloads_interrupted_on_controller_teardown("CONTROLLER_CLOSED");
+        let keep_awake = self.tabs.active_tab().keep_awake;
+        if !keep_awake {
+            self.mark_active_downloads_interrupted_on_controller_teardown("CONTROLLER_CLOSED");
+        }
         if let Some((tab_id, live_src, live_title)) = self
             .webview_host
-            .close_active_controller(release_env_if_no_pages)
+            .park_or_retain_active_controller(keep_awake, release_env_if_no_pages)
         {
             let mut saved_x = 0.0;
             let mut saved_y = 0.0;
@@ -8955,26 +9325,42 @@ impl BrowserApp {
                     } else {
                         tab.pending_url = None;
                     }
-                    tab.is_parked = true;
+                    tab.is_parked = !keep_awake;
                 }
                 if let Some(s) = &tab.saved_scroll {
                     saved_x = s.scroll_x;
                     saved_y = s.scroll_y;
                 }
             }
-            self.telemetry.log_event(
-                "controller_closed_and_parked",
-                &format!(
-                    "\"tab_id\":{tab_id},\"saved_scroll_x\":{saved_x:.1},\"saved_scroll_y\":{saved_y:.1}"
-                ),
-            );
+            if keep_awake {
+                self.telemetry
+                    .log_event("controller_retained_awake", &format!("\"tab_id\":{tab_id}"));
+            } else {
+                self.telemetry.log_event(
+                    "controller_closed_and_parked",
+                    &format!(
+                        "\"tab_id\":{tab_id},\"saved_scroll_x\":{saved_x:.1},\"saved_scroll_y\":{saved_y:.1}"
+                    ),
+                );
+            }
         }
     }
 
-    /// Activates the newly selected tab, reloading its saved URL if it was a loaded/parked tab.
-    /// If the newly selected tab is blank, releases the WebView2 environment so no loaded page remains active.
+    /// Activates the newly selected tab, revealing a retained awake controller or reloading a parked URL.
+    /// If the newly selected tab is blank, releases the WebView2 environment when no loaded/retained page remains.
     fn activate_current_tab(&mut self) {
         self.cancel_pending_scroll_restore("activating_tab");
+        let active_id = self.tabs.active_tab_id();
+        if self
+            .webview_host
+            .activate_retained_controller(active_id, self.layout.content_rect)
+        {
+            self.tabs.active_tab_mut().is_parked = false;
+            self.sync_controls_with_active_tab(false);
+            self.telemetry
+                .log_event("retained_tab_activated", &format!("\"tab_id\":{active_id}"));
+            return;
+        }
         let saved_url = self.tabs.active_tab().target_url().map(str::to_string);
         if let Some(url) = saved_url {
             let was_parked = self.tabs.active_tab().is_parked;
@@ -8985,6 +9371,7 @@ impl BrowserApp {
                 .current_entry()
                 .is_some_and(|e| e.non_reconstructible_post);
             if was_parked && is_non_idempotent_post {
+                self.webview_host.close_all_retained_controllers();
                 self.webview_host.close_active_controller(true);
                 self.tabs.active_tab_mut().set_error(format!(
                     "Form Resubmission Prevented: The parked page at '{url}' was created by a non-idempotent POST request and cannot be automatically replayed. Press Reload or submit the address bar to request the URL again."
@@ -9165,6 +9552,9 @@ impl BrowserApp {
             // Release environment if no remaining tab has a web page
             self.webview_host
                 .close_active_controller(!will_have_any_urls);
+        } else if self.webview_host.has_retained_controller(closing_id) {
+            self.webview_host
+                .park_retained_tab(closing_id, !will_have_any_urls);
         }
 
         let prev_positions = self.snapshot_tab_positions();
@@ -9203,6 +9593,7 @@ impl BrowserApp {
 
         // If the final live page just closed and all remaining tabs are blank, release WebView2 environment references
         if !self.any_tab_has_url() {
+            self.webview_host.close_all_retained_controllers();
             self.webview_host.close_active_controller(true);
             self.telemetry.log_event(
                 "webview_references_released",
@@ -10160,6 +10551,7 @@ impl BrowserApp {
                     bytes_received,
                     total_bytes,
                     result_file_path,
+                    can_resume,
                 } => {
                     self.on_download_state_changed_event(
                         tab_id,
@@ -10170,6 +10562,7 @@ impl BrowserApp {
                         bytes_received,
                         total_bytes,
                         result_file_path,
+                        can_resume,
                     );
                 }
             }
@@ -10420,6 +10813,22 @@ impl BrowserApp {
     }
 
     fn hit_test(&self, pt: POINT) -> HitTarget {
+        if self.memory_panel_open {
+            if pt_in_rect(self.layout.memory_panel_close_rect, pt) {
+                return HitTarget::MemoryPanelCloseButton;
+            }
+            for &(tab_id, row_rc, btn_rc) in &self.layout.memory_panel_row_rects {
+                if pt_in_rect(btn_rc, pt) {
+                    return HitTarget::MemoryRowToggleAwake(tab_id);
+                }
+                if pt_in_rect(row_rc, pt) {
+                    return HitTarget::MemoryRowSwitch(tab_id);
+                }
+            }
+        }
+        if pt_in_rect(self.layout.workspace_btn_rect, pt) {
+            return HitTarget::WorkspaceButton;
+        }
         for &(gid, chip_rc) in &self.layout.tab_group_chips {
             if pt_in_rect(chip_rc, pt) {
                 return HitTarget::TabGroupChip(gid);
@@ -10608,6 +11017,12 @@ impl BrowserApp {
                 if row.open_btn_rect.right > row.open_btn_rect.left
                     && pt_in_rect(row.open_btn_rect, pt)
                 {
+                    if let Some(entry) = self.downloads.entries().get(row.store_index)
+                        && (entry.status == DownloadStatus::InProgress
+                            || (entry.status == DownloadStatus::Paused && entry.can_resume))
+                    {
+                        return HitTarget::DownloadRowPauseResume(row.download_id);
+                    }
                     return HitTarget::DownloadRowOpenFile(row.store_index);
                 }
                 if pt_in_rect(row.primary_btn_rect, pt)
@@ -10719,6 +11134,23 @@ impl BrowserApp {
             }
             if pt_in_rect(self.layout.st_about_open_update_rect, pt) {
                 return HitTarget::SettingsOpenUpdateUrlButton;
+            }
+            if pt_in_rect(self.layout.st_custom_engines_add_rect, pt) {
+                return HitTarget::SettingsAddCustomEngineButton;
+            }
+            for &(ei, _, edit_rc, rem_rc) in &self.layout.st_custom_engine_row_rects {
+                if pt_in_rect(edit_rc, pt) {
+                    return HitTarget::SettingsEditCustomEngineButton(ei);
+                }
+                if pt_in_rect(rem_rc, pt) {
+                    return HitTarget::SettingsRemoveCustomEngineButton(ei);
+                }
+            }
+            if pt_in_rect(self.layout.st_network_vpn_btn_rect, pt) {
+                return HitTarget::SettingsNetworkVpnButton;
+            }
+            if pt_in_rect(self.layout.st_network_dns_btn_rect, pt) {
+                return HitTarget::SettingsNetworkDnsButton;
             }
         }
         if self.settings.effective().show_bookmarks_bar && !self.is_fullscreen {
@@ -10960,6 +11392,28 @@ impl BrowserApp {
                 3,
                 PCWSTR(copy_label.as_ptr()),
             );
+            let is_tab_awake = self.tabs.get_tab(tab_id).is_some_and(|t| t.keep_awake);
+            let is_web_or_active = self
+                .tabs
+                .get_tab(tab_id)
+                .is_some_and(|t| t.committed_url.is_some() || t.pending_url.is_some());
+            let awake_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if is_web_or_active {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let awake_label = pwstr_from_str(if is_tab_awake {
+                "Park tab (stop keeping awake)"
+            } else {
+                "Keep this tab awake"
+            });
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                awake_flags,
+                11,
+                PCWSTR(awake_label.as_ptr()),
+            );
             let has_others = self
                 .tabs
                 .tabs()
@@ -11195,6 +11649,9 @@ impl BrowserApp {
                         let _ = InvalidateRect(Some(self.hwnd), None, false);
                     }
                 }
+                11 => {
+                    self.toggle_keep_tab_awake(tab_id);
+                }
                 other => {
                     let id_usize = other as usize;
                     if let Some(&(_, target_gid)) =
@@ -11207,6 +11664,280 @@ impl BrowserApp {
                     }
                 }
             }
+        }
+    }
+
+    fn sync_active_workspace_record(&mut self) {
+        let (tabs, groups, active_index) = self.tabs.snapshot_workspace_state();
+        if let Some(ws) = self.workspaces.get_mut(self.active_workspace_idx) {
+            ws.tabs = tabs;
+            ws.groups = groups;
+            ws.active_index = active_index;
+        }
+    }
+
+    pub fn switch_workspace(&mut self, target_idx: usize) {
+        if target_idx == self.active_workspace_idx || target_idx >= self.workspaces.len() {
+            return;
+        }
+        let release_env = !self.webview_host.reuse_environment()
+            || (!self.any_tab_has_url() && self.webview_host.retained_controller_count() == 0);
+        self.park_outgoing_active_tab(release_env);
+        self.sync_active_workspace_record();
+        self.active_workspace_idx = target_idx;
+        let ws = &self.workspaces[target_idx];
+        self.tabs
+            .load_workspace_state(ws.tabs.clone(), ws.groups.clone(), ws.active_index);
+        self.tab_strip_focused_id = None;
+        let active_id = self.tabs.active_tab_id();
+        if self.webview_host.has_retained_controller(active_id) {
+            self.activate_current_tab();
+        } else {
+            self.sync_controls_with_active_tab(false);
+        }
+        self.ensure_active_tab_visible_in_strip();
+        self.recompute_layout();
+        self.schedule_session_save();
+        self.telemetry.log_event(
+            "workspace_switched",
+            &format!(
+                "\"workspace_idx\":{target_idx},\"name\":\"{}\",\"tabs\":{}",
+                self.workspaces[target_idx].name.replace('"', "\\\""),
+                self.tabs.tabs().len()
+            ),
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn create_workspace(&mut self, name: String) {
+        let clean = name.trim();
+        let ws_name = if clean.is_empty() {
+            format!("Workspace {}", self.next_workspace_id)
+        } else {
+            clean.chars().take(28).collect()
+        };
+        let release_env = !self.webview_host.reuse_environment()
+            || (!self.any_tab_has_url() && self.webview_host.retained_controller_count() == 0);
+        self.park_outgoing_active_tab(release_env);
+        self.sync_active_workspace_record();
+        let id = self.next_workspace_id;
+        self.next_workspace_id += 1;
+        self.workspaces.push(crate::tabs::WorkspaceRecord {
+            id,
+            name: ws_name.clone(),
+            tabs: Vec::new(),
+            groups: Vec::new(),
+            active_index: 0,
+        });
+        let new_idx = self.workspaces.len() - 1;
+        self.active_workspace_idx = new_idx;
+        self.tabs.load_workspace_state(Vec::new(), Vec::new(), 0);
+        self.sync_active_workspace_record();
+        self.sync_controls_with_active_tab(true);
+        self.recompute_layout();
+        self.schedule_session_save();
+        self.telemetry.log_event(
+            "workspace_created",
+            &format!(
+                "\"workspace_id\":{id},\"name\":\"{}\"",
+                ws_name.replace('"', "\\\"")
+            ),
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn rename_active_workspace(&mut self, name: String) {
+        let clean = name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(ws) = self.workspaces.get_mut(self.active_workspace_idx) {
+            ws.name = clean.chars().take(28).collect();
+            self.schedule_session_save();
+            self.recompute_layout();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    pub fn delete_workspace(&mut self, idx: usize) {
+        if self.workspaces.len() <= 1 || idx >= self.workspaces.len() {
+            return;
+        }
+        if idx == self.active_workspace_idx {
+            let next_idx = if idx > 0 { idx - 1 } else { 1 };
+            self.switch_workspace(next_idx);
+        }
+        let removed_idx = if idx < self.active_workspace_idx {
+            self.active_workspace_idx -= 1;
+            idx
+        } else {
+            idx
+        };
+        let removed = self.workspaces.remove(removed_idx);
+        for t in &removed.tabs {
+            if self.webview_host.has_retained_controller(t.id) {
+                self.webview_host.park_retained_tab(t.id, false);
+            }
+        }
+        self.schedule_session_save();
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn show_workspace_menu(&mut self) {
+        unsafe {
+            let Ok(hmenu) = windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() else {
+                return;
+            };
+            for (i, ws) in self.workspaces.iter().enumerate() {
+                let count = if i == self.active_workspace_idx {
+                    self.tabs.tabs().len()
+                } else {
+                    ws.tabs.len().max(1)
+                };
+                let label = pwstr_from_str(&format!("{} ({} tabs)", ws.name, count));
+                let mut flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED;
+                if i == self.active_workspace_idx {
+                    flags |= windows::Win32::UI::WindowsAndMessaging::MF_CHECKED;
+                }
+                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                    hmenu,
+                    flags,
+                    1000 + i,
+                    PCWSTR(label.as_ptr()),
+                );
+            }
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
+                0,
+                PCWSTR::null(),
+            );
+            let new_lbl = pwstr_from_str("New workspace...");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                2001,
+                PCWSTR(new_lbl.as_ptr()),
+            );
+            let ren_lbl = pwstr_from_str("Rename current workspace...");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                2002,
+                PCWSTR(ren_lbl.as_ptr()),
+            );
+            let del_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if self.workspaces.len() > 1 {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let del_lbl = pwstr_from_str("Delete current workspace");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                del_flags,
+                2003,
+                PCWSTR(del_lbl.as_ptr()),
+            );
+
+            let mut pt = POINT {
+                x: self.layout.workspace_btn_rect.left,
+                y: self.layout.workspace_btn_rect.bottom + 2,
+            };
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
+            let cmd = windows::Win32::UI::WindowsAndMessaging::TrackPopupMenu(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD
+                    | windows::Win32::UI::WindowsAndMessaging::TPM_LEFTBUTTON,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(hmenu);
+            let id = cmd.0 as usize;
+            if (1000..2000).contains(&id) {
+                self.switch_workspace(id - 1000);
+            } else if id == 2001 {
+                let default_name = format!("Workspace {}", self.next_workspace_id);
+                if let Some(name) = prompt_group_name_dialog(self.hwnd, &default_name) {
+                    self.create_workspace(name);
+                }
+            } else if id == 2002 {
+                let cur = self
+                    .workspaces
+                    .get(self.active_workspace_idx)
+                    .map(|w| w.name.clone())
+                    .unwrap_or_default();
+                if let Some(name) = prompt_group_name_dialog(self.hwnd, &cur) {
+                    self.rename_active_workspace(name);
+                }
+            } else if id == 2003 {
+                let cur_idx = self.active_workspace_idx;
+                self.delete_workspace(cur_idx);
+            }
+        }
+    }
+
+    pub fn toggle_keep_tab_awake(&mut self, tab_id: TabId) {
+        let Some(currently_awake) = self.tabs.get_tab(tab_id).map(|t| t.keep_awake) else {
+            return;
+        };
+        if currently_awake {
+            let _ = self.tabs.set_keep_awake(tab_id, false);
+            if tab_id != self.tabs.active_tab_id()
+                && self.webview_host.has_retained_controller(tab_id)
+            {
+                let release_env = !self.webview_host.reuse_environment()
+                    || (!self.any_tab_has_url()
+                        && self.webview_host.retained_controller_count() <= 1);
+                if let Some((src, title)) = self.webview_host.park_retained_tab(tab_id, release_env)
+                    && let Some(tab) = self.tabs.get_tab_mut(tab_id)
+                {
+                    if let Some(u) = src {
+                        tab.update_committed_url(u.clone());
+                        tab.address_draft = u;
+                    }
+                    if let Some(t) = title {
+                        tab.title = t;
+                    }
+                    tab.is_parked = true;
+                }
+            }
+            self.telemetry
+                .log_event("tab_keep_awake_disabled", &format!("\"tab_id\":{tab_id}"));
+        } else {
+            match self.tabs.set_keep_awake(tab_id, true) {
+                Ok(_) => {
+                    self.telemetry
+                        .log_event("tab_keep_awake_enabled", &format!("\"tab_id\":{tab_id}"));
+                }
+                Err(msg) => {
+                    self.telemetry.log_event(
+                        "tab_keep_awake_limit_reached",
+                        &format!(
+                            "\"tab_id\":{tab_id},\"msg\":\"{}\"",
+                            msg.replace('"', "\\\"")
+                        ),
+                    );
+                }
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -11234,6 +11965,22 @@ impl BrowserApp {
                 self.close_browser_menu();
             }
             match released_on {
+                HitTarget::WorkspaceButton => {
+                    self.show_workspace_menu();
+                }
+                HitTarget::MemoryPanelCloseButton => {
+                    self.close_memory_panel();
+                }
+                HitTarget::MemoryRowSwitch(tab_id) => {
+                    self.close_memory_panel();
+                    self.switch_to_tab_id(tab_id);
+                }
+                HitTarget::MemoryRowToggleAwake(tab_id) => {
+                    self.toggle_keep_tab_awake(tab_id);
+                    self.refresh_memory_panel_stats();
+                    self.recompute_layout();
+                    self.sync_library_panel_popup();
+                }
                 HitTarget::TabGroupChip(gid) => {
                     if self.tabs.toggle_group_collapsed(gid).is_some() {
                         self.schedule_session_save();
@@ -11424,6 +12171,9 @@ impl BrowserApp {
                 HitTarget::DownloadRowCancel(dl_id) => {
                     self.cancel_download_by_id(dl_id);
                 }
+                HitTarget::DownloadRowPauseResume(dl_id) => {
+                    self.toggle_pause_resume_download(dl_id);
+                }
                 HitTarget::DownloadRowOpenFile(store_idx) => {
                     self.open_download_file_at_index(store_idx);
                 }
@@ -11551,6 +12301,21 @@ impl BrowserApp {
                 HitTarget::SettingsOpenUpdateUrlButton => {
                     self.open_update_download_url();
                 }
+                HitTarget::SettingsAddCustomEngineButton => {
+                    self.add_custom_search_engine_prompt();
+                }
+                HitTarget::SettingsEditCustomEngineButton(idx) => {
+                    self.edit_custom_search_engine_prompt(idx);
+                }
+                HitTarget::SettingsRemoveCustomEngineButton(idx) => {
+                    self.remove_custom_search_engine(idx);
+                }
+                HitTarget::SettingsNetworkVpnButton => {
+                    self.open_windows_settings_uri("ms-settings:network-vpn");
+                }
+                HitTarget::SettingsNetworkDnsButton => {
+                    self.open_windows_settings_uri("ms-settings:network-status");
+                }
                 _ => {}
             }
         }
@@ -11599,6 +12364,7 @@ impl BrowserApp {
             | HitTarget::DownloadsLifecycleKeepButton
             | HitTarget::DownloadsLifecycleCancelAndProceedButton
             | HitTarget::DownloadRowCancel(_)
+            | HitTarget::DownloadRowPauseResume(_)
             | HitTarget::SettingsPanelRestoreDefaultsButton
             | HitTarget::SettingsCategory(_)
             | HitTarget::SettingsClearSearchButton
@@ -11708,6 +12474,41 @@ impl BrowserApp {
                 return true;
             }
         }
+        if self.memory_panel_open && !ctrl_down && !alt_down {
+            let count = self.tabs.tabs().len();
+            if vk == VK_ESCAPE.0 {
+                self.close_memory_panel();
+                return true;
+            }
+            if count > 0 {
+                if vk == VK_DOWN.0 || (vk == VK_TAB.0 && !shift_down) {
+                    self.memory_panel_selected = (self.memory_panel_selected + 1) % count;
+                    self.recompute_layout();
+                    self.sync_library_panel_popup();
+                    return true;
+                }
+                if vk == VK_UP.0 || (vk == VK_TAB.0 && shift_down) {
+                    self.memory_panel_selected = (self.memory_panel_selected + count - 1) % count;
+                    self.recompute_layout();
+                    self.sync_library_panel_popup();
+                    return true;
+                }
+                let sel_idx = self.memory_panel_selected.min(count - 1);
+                let sel_id = self.tabs.tabs()[sel_idx].id;
+                if vk == VK_RETURN.0 {
+                    self.close_memory_panel();
+                    self.switch_to_tab_id(sel_id);
+                    return true;
+                }
+                if vk == VK_SPACE.0 || vk == b'P' as u16 {
+                    self.toggle_keep_tab_awake(sel_id);
+                    self.refresh_memory_panel_stats();
+                    self.recompute_layout();
+                    self.sync_library_panel_popup();
+                    return true;
+                }
+            }
+        }
         if self.tab_search_open && !ctrl_down && !alt_down {
             let matches = self.tabs.search_tabs(&self.tab_search_query);
             let count = matches.len();
@@ -11798,6 +12599,14 @@ impl BrowserApp {
         if ctrl_down && shift_down {
             if vk == b'A' as u16 {
                 self.open_tab_search();
+                return true;
+            }
+            if vk == b'M' as u16 {
+                if self.memory_panel_open {
+                    self.close_memory_panel();
+                } else {
+                    self.open_memory_panel();
+                }
                 return true;
             }
             if vk == VK_O.0 || vk == b'O' as u16 {
@@ -16050,6 +16859,7 @@ impl BrowserApp {
                     clean_exit: true,
                     groups: Vec::new(),
                     tabs: saved_tabs,
+                    workspaces: Vec::new(),
                 });
                 self.recompute_layout();
 
@@ -16182,6 +16992,7 @@ impl BrowserApp {
                         self.history_panel_open = false;
 
                         self.downloads_panel_open = true;
+                        self.memory_panel_open = false;
                         self.download_unread_completed = 0;
                         self.recompute_layout();
                         if !self.verify_layout_non_overlapping_and_in_bounds() {
@@ -16417,6 +17228,7 @@ impl BrowserApp {
         }
         self.flush_browsing_history_save_now("window_closing");
         self.flush_downloads_save_now("window_closing");
+        self.webview_host.close_all_retained_controllers();
         self.webview_host.close_active_controller(true);
     }
 
@@ -16424,6 +17236,7 @@ impl BrowserApp {
         self.flush_session_save_now("window_destroying");
         self.flush_browsing_history_save_now("window_destroying");
         self.flush_downloads_save_now("window_destroying");
+        self.webview_host.close_all_retained_controllers();
         self.webview_host.close_active_controller(true);
         if !self.browser_menu_hwnd.is_invalid() {
             unsafe {
@@ -16762,6 +17575,48 @@ impl BrowserApp {
         };
         fill_solid_rect(hdc, strip_sep, pal.border_subtle);
 
+        // Workspace switcher pill on the left of the tab strip
+        let ws_rc = self.layout.workspace_btn_rect;
+        let ws_hovered = self.hover_target == HitTarget::WorkspaceButton;
+        let ws_pressed = self.pressed_target == HitTarget::WorkspaceButton;
+        let ws_bg = if ws_pressed {
+            pal.bg_btn_pressed
+        } else if ws_hovered {
+            pal.bg_btn_hover
+        } else {
+            pal.bg_tab_idle
+        };
+        draw_round_box(
+            hdc,
+            ws_rc,
+            self.layout.scale(7),
+            ws_bg,
+            if ws_hovered {
+                pal.border_active
+            } else {
+                pal.border_subtle
+            },
+        );
+        let ws_name = self
+            .workspaces
+            .get(self.active_workspace_idx)
+            .map(|w| w.name.as_str())
+            .unwrap_or("Main");
+        let mut ws_txt_rc = RECT {
+            left: ws_rc.left + self.layout.scale(8),
+            top: ws_rc.top,
+            right: ws_rc.right - self.layout.scale(6),
+            bottom: ws_rc.bottom,
+        };
+        draw_text_line(
+            hdc,
+            &format!("{ws_name} ▾"),
+            &mut ws_txt_rc,
+            self.fonts.ui_font,
+            pal.text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
         let active_idx = self.tabs.active_index();
         let radius = self.layout.scale(10);
         let frame_now = self.anim_now();
@@ -16956,7 +17811,18 @@ impl BrowserApp {
                 draw_round_box(hdc, dot_rc, dot_size / 2, pal.accent, pal.accent);
                 text_left += dot_size + self.layout.scale(5);
             }
-            if tab.visual_state == TabVisualState::Loading {
+            if tab.keep_awake {
+                let dot_size = self.layout.scale(6).max(4);
+                let dot_y = t_rect.top + ((t_rect.bottom - t_rect.top) - dot_size) / 2;
+                let dot_rc = RECT {
+                    left: text_left,
+                    top: dot_y,
+                    right: text_left + dot_size,
+                    bottom: dot_y + dot_size,
+                };
+                draw_round_box(hdc, dot_rc, dot_size / 2, pal.accent, pal.accent);
+                text_left += dot_size + self.layout.scale(5);
+            } else if tab.visual_state == TabVisualState::Loading {
                 let dot_size = self.layout.scale(6).max(4);
                 let dot_y = t_rect.top + ((t_rect.bottom - t_rect.top) - dot_size) / 2;
                 let dot_rc = RECT {
@@ -18779,13 +19645,16 @@ impl BrowserApp {
             };
             let icon_col = match entry.status {
                 DownloadStatus::InProgress | DownloadStatus::PromptingSaveAs => pal.accent,
+                DownloadStatus::Paused => pal.text_secondary,
                 DownloadStatus::Completed => pal.accent,
                 DownloadStatus::Canceled => pal.text_secondary,
                 DownloadStatus::Interrupted => pal.warn_nomatch,
             };
             let sw = self.icon_stroke_w();
             match entry.status {
-                DownloadStatus::PromptingSaveAs | DownloadStatus::InProgress => {
+                DownloadStatus::PromptingSaveAs
+                | DownloadStatus::InProgress
+                | DownloadStatus::Paused => {
                     draw_icon_download(hdc, icon_rc, icon_col, sw);
                 }
                 DownloadStatus::Completed => {
@@ -18803,6 +19672,7 @@ impl BrowserApp {
             };
             let name_col = match entry.status {
                 DownloadStatus::InProgress | DownloadStatus::PromptingSaveAs => pal.accent,
+                DownloadStatus::Paused => pal.text_primary,
                 DownloadStatus::Completed => pal.text_primary,
                 DownloadStatus::Canceled => pal.text_secondary,
                 DownloadStatus::Interrupted => pal.warn_nomatch,
@@ -18853,7 +19723,13 @@ impl BrowserApp {
             };
 
             if row.open_btn_rect.right > row.open_btn_rect.left {
-                let open_hov = self.hover_target == HitTarget::DownloadRowOpenFile(row.store_index);
+                let is_pause_btn = entry.status == DownloadStatus::InProgress;
+                let is_resume_btn = entry.status == DownloadStatus::Paused && entry.can_resume;
+                let open_hov = match self.hover_target {
+                    HitTarget::DownloadRowOpenFile(i) => i == row.store_index,
+                    HitTarget::DownloadRowPauseResume(id) => id == row.download_id,
+                    _ => false,
+                };
                 draw_round_box(
                     hdc,
                     row.open_btn_rect,
@@ -18870,9 +19746,16 @@ impl BrowserApp {
                     },
                 );
                 let mut o_rc = row.open_btn_rect;
+                let btn_lbl = if is_pause_btn {
+                    "Pause"
+                } else if is_resume_btn {
+                    "Resume"
+                } else {
+                    "Open"
+                };
                 draw_text_line(
                     hdc,
-                    "Open",
+                    btn_lbl,
                     &mut o_rc,
                     self.fonts.small_font,
                     if open_hov {
@@ -19003,6 +19886,7 @@ impl BrowserApp {
             "Privacy & site data",
             "About KitBrowser",
             "Keyboard shortcuts",
+            "Network",
         ];
         for (i, label) in categories.iter().enumerate() {
             let cat_rc = self.layout.st_cat_rects[i];
@@ -19805,6 +20689,137 @@ impl BrowserApp {
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
             }
+            if self.layout.st_custom_engines_add_rect.right
+                > self.layout.st_custom_engines_add_rect.left
+            {
+                let add_rc = self.layout.st_custom_engines_add_rect;
+                let mut hdr_rc = RECT {
+                    left: row_rc.left,
+                    top: add_rc.top,
+                    right: add_rc.left - self.layout.scale(8),
+                    bottom: add_rc.bottom,
+                };
+                draw_text_line(
+                    hdc,
+                    "Custom search engines & shortcuts",
+                    &mut hdr_rc,
+                    self.fonts.ui_bold_font,
+                    pal.text_primary,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                let add_hov = self.hover_target == HitTarget::SettingsAddCustomEngineButton;
+                draw_round_box(
+                    hdc,
+                    add_rc,
+                    self.layout.scale(7),
+                    if add_hov {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_card
+                    },
+                    if add_hov {
+                        pal.accent
+                    } else {
+                        pal.border_subtle
+                    },
+                );
+                let mut a_txt = add_rc;
+                draw_text_line(
+                    hdc,
+                    "+ Add engine",
+                    &mut a_txt,
+                    self.fonts.small_font,
+                    if add_hov {
+                        pal.accent
+                    } else {
+                        pal.text_primary
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+
+                for &(ei, r_rc, edit_rc, rem_rc) in &self.layout.st_custom_engine_row_rects {
+                    let Some(eng) = eff.custom_engines.get(ei) else {
+                        continue;
+                    };
+                    draw_round_box(
+                        hdc,
+                        r_rc,
+                        self.layout.scale(8),
+                        pal.bg_card,
+                        pal.border_subtle,
+                    );
+                    let mut info_rc = RECT {
+                        left: r_rc.left + self.layout.scale(10),
+                        top: r_rc.top,
+                        right: edit_rc.left - self.layout.scale(8),
+                        bottom: r_rc.bottom,
+                    };
+                    draw_text_line(
+                        hdc,
+                        &format!("{}  ·  {}  ·  {}", eng.keyword, eng.name, eng.url_template),
+                        &mut info_rc,
+                        self.fonts.small_font,
+                        pal.text_primary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let edit_hov =
+                        self.hover_target == HitTarget::SettingsEditCustomEngineButton(ei);
+                    draw_round_box(
+                        hdc,
+                        edit_rc,
+                        self.layout.scale(6),
+                        if edit_hov {
+                            pal.bg_btn_hover
+                        } else {
+                            pal.bg_tab_idle
+                        },
+                        if edit_hov {
+                            pal.accent
+                        } else {
+                            pal.border_subtle
+                        },
+                    );
+                    let mut et = edit_rc;
+                    draw_text_line(
+                        hdc,
+                        "Edit",
+                        &mut et,
+                        self.fonts.small_font,
+                        pal.text_primary,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let rem_hov =
+                        self.hover_target == HitTarget::SettingsRemoveCustomEngineButton(ei);
+                    draw_round_box(
+                        hdc,
+                        rem_rc,
+                        self.layout.scale(6),
+                        if rem_hov {
+                            pal.bg_btn_hover
+                        } else {
+                            pal.bg_tab_idle
+                        },
+                        if rem_hov {
+                            pal.warn_nomatch
+                        } else {
+                            pal.border_subtle
+                        },
+                    );
+                    let mut rt = rem_rc;
+                    draw_text_line(
+                        hdc,
+                        "Remove",
+                        &mut rt,
+                        self.fonts.small_font,
+                        if rem_hov {
+                            pal.warn_nomatch
+                        } else {
+                            pal.text_secondary
+                        },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                }
+            }
         }
 
         if show_download {
@@ -20477,6 +21492,148 @@ impl BrowserApp {
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_dc);
             }
+        }
+        if self.settings_selected_category == 7 && self.settings_search_query.trim().is_empty() {
+            let list_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(48);
+            let scroll = self
+                .settings_scroll_offset
+                .clamp(0, self.layout.st_max_scroll);
+            let sec_h = self.layout.scale(28);
+            let row_h = self.layout.scale(68);
+            let row_gap = self.layout.scale(10);
+            let ny = list_top - scroll + self.settings_content_slide_px();
+            draw_section_hdr("Network & system settings", ny);
+            let vpn_btn = self.layout.st_network_vpn_btn_rect;
+            let dns_btn = self.layout.st_network_dns_btn_rect;
+            let r1 = RECT {
+                left: mp.left,
+                top: ny + sec_h,
+                right: mp.right,
+                bottom: ny + sec_h + row_h,
+            };
+            draw_row_chrome(
+                r1,
+                false,
+                self.hover_target == HitTarget::SettingsNetworkVpnButton,
+            );
+            let mut l1 = RECT {
+                left: r1.left + self.layout.scale(12),
+                top: r1.top + self.layout.scale(10),
+                right: vpn_btn.left - self.layout.scale(8),
+                bottom: r1.top + self.layout.scale(32),
+            };
+            draw_text_line(
+                hdc,
+                "Windows VPN settings",
+                &mut l1,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut d1 = RECT {
+                left: r1.left + self.layout.scale(12),
+                top: r1.top + self.layout.scale(32),
+                right: vpn_btn.left - self.layout.scale(8),
+                bottom: r1.top + self.layout.scale(54),
+            };
+            draw_text_line(
+                hdc,
+                "Opens Windows VPN settings (KitBrowser does not collect VPN credentials).",
+                &mut d1,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let vpn_hov = self.hover_target == HitTarget::SettingsNetworkVpnButton;
+            draw_round_box(
+                hdc,
+                vpn_btn,
+                self.layout.scale(7),
+                if vpn_hov {
+                    pal.bg_btn_hover
+                } else {
+                    pal.bg_tab_idle
+                },
+                if vpn_hov {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+            let mut vt = vpn_btn;
+            draw_text_line(
+                hdc,
+                "Open Windows VPN settings",
+                &mut vt,
+                self.fonts.small_font,
+                pal.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let r2 = RECT {
+                left: mp.left,
+                top: r1.bottom + row_gap,
+                right: mp.right,
+                bottom: r1.bottom + row_gap + row_h,
+            };
+            draw_row_chrome(
+                r2,
+                false,
+                self.hover_target == HitTarget::SettingsNetworkDnsButton,
+            );
+            let mut l2 = RECT {
+                left: r2.left + self.layout.scale(12),
+                top: r2.top + self.layout.scale(10),
+                right: dns_btn.left - self.layout.scale(8),
+                bottom: r2.top + self.layout.scale(32),
+            };
+            draw_text_line(
+                hdc,
+                "Windows DNS settings",
+                &mut l2,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut d2 = RECT {
+                left: r2.left + self.layout.scale(12),
+                top: r2.top + self.layout.scale(32),
+                right: dns_btn.left - self.layout.scale(8),
+                bottom: r2.top + self.layout.scale(54),
+            };
+            draw_text_line(
+                hdc,
+                "Opens Windows network & DNS settings (browser-level encrypted DNS is deferred).",
+                &mut d2,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let dns_hov = self.hover_target == HitTarget::SettingsNetworkDnsButton;
+            draw_round_box(
+                hdc,
+                dns_btn,
+                self.layout.scale(7),
+                if dns_hov {
+                    pal.bg_btn_hover
+                } else {
+                    pal.bg_tab_idle
+                },
+                if dns_hov {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+            let mut dt = dns_btn;
+            draw_text_line(
+                hdc,
+                "Open Windows DNS settings",
+                &mut dt,
+                self.fonts.small_font,
+                pal.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_scroll_dc);
@@ -21791,6 +22948,10 @@ impl BrowserApp {
     }
 
     pub fn open_windows_default_apps(&self) {
+        self.open_windows_settings_uri("ms-settings:defaultapps");
+    }
+
+    pub fn open_windows_settings_uri(&self, uri: &str) {
         #[link(name = "shell32")]
         unsafe extern "system" {
             fn ShellExecuteW(
@@ -21802,7 +22963,7 @@ impl BrowserApp {
                 nshowcmd: i32,
             ) -> isize;
         }
-        let uri_w = pwstr_from_str("ms-settings:defaultapps");
+        let uri_w = pwstr_from_str(uri);
         let open_w = pwstr_from_str("open");
         unsafe {
             let _ = ShellExecuteW(
@@ -21813,6 +22974,84 @@ impl BrowserApp {
                 PCWSTR::null(),
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
             );
+        }
+    }
+
+    pub fn add_custom_search_engine_prompt(&mut self) {
+        let Some(name) = prompt_group_name_dialog(self.hwnd, "YouTube") else {
+            return;
+        };
+        let Some(keyword) = prompt_group_name_dialog(self.hwnd, "yt") else {
+            return;
+        };
+        let Some(tpl) = prompt_group_name_dialog(
+            self.hwnd,
+            "https://www.youtube.com/results?search_query={query}",
+        ) else {
+            return;
+        };
+        match crate::settings::validate_custom_search_engine(&name, &keyword, &tpl) {
+            Ok(engine) => {
+                let mut next = self.settings.effective();
+                if next.custom_engines.len() < crate::settings::MAX_CUSTOM_SEARCH_ENGINES {
+                    next.custom_engines.push(engine);
+                    let _ = self
+                        .settings
+                        .apply_and_save(&self._profile_guard.user_data_folder, next);
+                    self.settings_status_message =
+                        Some(("Custom search engine added.".to_string(), false));
+                    self.recompute_layout();
+                }
+            }
+            Err(err) => {
+                self.settings_status_message = Some((err, true));
+            }
+        }
+    }
+
+    pub fn edit_custom_search_engine_prompt(&mut self, index: usize) {
+        let cur = self.settings.effective();
+        let Some(existing) = cur.custom_engines.get(index).cloned() else {
+            return;
+        };
+        let Some(name) = prompt_group_name_dialog(self.hwnd, &existing.name) else {
+            return;
+        };
+        let Some(keyword) = prompt_group_name_dialog(self.hwnd, &existing.keyword) else {
+            return;
+        };
+        let Some(tpl) = prompt_group_name_dialog(self.hwnd, &existing.url_template) else {
+            return;
+        };
+        match crate::settings::validate_custom_search_engine(&name, &keyword, &tpl) {
+            Ok(engine) => {
+                let mut next = cur;
+                if let Some(slot) = next.custom_engines.get_mut(index) {
+                    *slot = engine;
+                    let _ = self
+                        .settings
+                        .apply_and_save(&self._profile_guard.user_data_folder, next);
+                    self.settings_status_message =
+                        Some(("Custom search engine updated.".to_string(), false));
+                    self.recompute_layout();
+                }
+            }
+            Err(err) => {
+                self.settings_status_message = Some((err, true));
+            }
+        }
+    }
+
+    pub fn remove_custom_search_engine(&mut self, index: usize) {
+        let mut next = self.settings.effective();
+        if index < next.custom_engines.len() {
+            next.custom_engines.remove(index);
+            let _ = self
+                .settings
+                .apply_and_save(&self._profile_guard.user_data_folder, next);
+            self.settings_status_message =
+                Some(("Custom search engine removed.".to_string(), false));
+            self.recompute_layout();
         }
     }
 
@@ -21992,7 +23231,7 @@ impl BrowserApp {
 
     fn perform_update_and_restart(&mut self, installer_path: &std::path::Path) {
         if !self.is_private {
-            let snap = capture_session_from_tabs(&self.tabs);
+            let snap = self.capture_full_session_snapshot();
             let _ = save_session_atomic(&self._profile_guard.user_data_folder, &snap);
         }
         let Ok(exe_path) = std::env::current_exe() else {
@@ -22072,10 +23311,276 @@ impl BrowserApp {
         }
     }
 
+    pub fn refresh_memory_panel_stats(&mut self) {
+        let (host_b, wv2_b, wv2_cnt) = crate::bench::sample_kitbrowser_and_webview2_memory();
+        self.memory_host_pws_kb = host_b / 1024;
+        self.memory_wv2_pws_kb = wv2_b / 1024;
+        self.memory_wv2_proc_count = wv2_cnt;
+    }
+
+    pub fn open_memory_panel(&mut self) {
+        if self.browser_menu_open || self.ui_anim.menu_anim.is_some() {
+            self.browser_menu_open = false;
+            self.browser_menu_hover = None;
+            self.browser_menu_pressed = None;
+            self.ui_anim.menu_anim = None;
+            self.sync_browser_menu_popup();
+        }
+        self.bookmarks_panel_open = false;
+        self.history_panel_open = false;
+        self.downloads_panel_open = false;
+        self.tab_search_open = false;
+        if self.is_settings_tab_active() {
+            self.settings_panel_open = false;
+        }
+        self.memory_panel_open = true;
+        self.memory_panel_selected = self.tabs.active_index();
+        self.memory_panel_scroll = 0;
+        self.refresh_memory_panel_stats();
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        self.telemetry.log_event(
+            "memory_panel_opened",
+            &format!(
+                "\"host_kb\":{},\"wv2_kb\":{},\"wv2_procs\":{},\"tabs\":{},\"retained\":{}",
+                self.memory_host_pws_kb,
+                self.memory_wv2_pws_kb,
+                self.memory_wv2_proc_count,
+                self.tabs.tabs().len(),
+                self.tabs.retained_awake_count()
+            ),
+        );
+    }
+
+    pub fn close_memory_panel(&mut self) {
+        if !self.memory_panel_open {
+            return;
+        }
+        self.memory_panel_open = false;
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+        self.restore_sensible_focus_after_overlay_close();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn paint_memory_panel(&self, hdc: HDC) {
+        let pal = self.palette();
+        let fp_rect = self.layout.memory_panel_rect;
+        if fp_rect.right <= fp_rect.left {
+            return;
+        }
+        let sw = self.icon_stroke_w();
+        draw_round_box(
+            hdc,
+            fp_rect,
+            self.layout.scale(14),
+            pal.bg_card,
+            pal.border_subtle,
+        );
+
+        let hdr_h = self.layout.scale(42);
+        let mut title_rc = RECT {
+            left: fp_rect.left + self.layout.scale(16),
+            top: fp_rect.top,
+            right: self.layout.memory_panel_close_rect.left - self.layout.scale(8),
+            bottom: fp_rect.top + hdr_h,
+        };
+        draw_text_line(
+            hdc,
+            "Tab & Memory",
+            &mut title_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let close_rc = self.layout.memory_panel_close_rect;
+        let close_hov = self.hover_target == HitTarget::MemoryPanelCloseButton;
+        if close_hov {
+            draw_round_box(
+                hdc,
+                close_rc,
+                self.layout.scale(6),
+                pal.bg_btn_hover,
+                pal.border_active,
+            );
+        }
+        draw_icon_close(
+            hdc,
+            close_rc,
+            if close_hov {
+                pal.accent
+            } else {
+                pal.text_secondary
+            },
+            sw,
+        );
+
+        // Summary card: KitBrowser host + WebView2 process tree totals
+        let sum_rc = RECT {
+            left: fp_rect.left + self.layout.scale(12),
+            top: fp_rect.top + hdr_h + self.layout.scale(2),
+            right: fp_rect.right - self.layout.scale(12),
+            bottom: fp_rect.top + self.layout.scale(112),
+        };
+        draw_round_box(
+            hdc,
+            sum_rc,
+            self.layout.scale(10),
+            pal.bg_tab_idle,
+            pal.border_subtle,
+        );
+        let host_mib = (self.memory_host_pws_kb as f64) / 1024.0;
+        let wv2_mib = (self.memory_wv2_pws_kb as f64) / 1024.0;
+        let total_mib = host_mib + wv2_mib;
+        let mut line1_rc = RECT {
+            left: sum_rc.left + self.layout.scale(12),
+            top: sum_rc.top + self.layout.scale(8),
+            right: sum_rc.right - self.layout.scale(12),
+            bottom: sum_rc.top + self.layout.scale(28),
+        };
+        draw_text_line(
+            hdc,
+            &format!(
+                "Total: {total_mib:.1} MiB   (Awake: {}/{})",
+                self.tabs.retained_awake_count(),
+                crate::tabs::MAX_RETAINED_AWAKE_TABS
+            ),
+            &mut line1_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mut line2_rc = RECT {
+            left: sum_rc.left + self.layout.scale(12),
+            top: sum_rc.top + self.layout.scale(30),
+            right: sum_rc.right - self.layout.scale(12),
+            bottom: sum_rc.top + self.layout.scale(50),
+        };
+        draw_text_line(
+            hdc,
+            &format!(
+                "KitBrowser host: {host_mib:.1} MiB   ·   WebView2 ({}): {wv2_mib:.1} MiB",
+                self.memory_wv2_proc_count
+            ),
+            &mut line2_rc,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let active_id = self.tabs.active_tab_id();
+        for (idx_in_view, &(tab_id, row_rc, btn_rc)) in
+            self.layout.memory_panel_row_rects.iter().enumerate()
+        {
+            let Some(tab) = self.tabs.get_tab(tab_id) else {
+                continue;
+            };
+            let abs_idx = self.memory_panel_scroll + idx_in_view;
+            let is_sel = abs_idx == self.memory_panel_selected;
+            let is_hov = self.hover_target == HitTarget::MemoryRowSwitch(tab_id)
+                || self.hover_target == HitTarget::MemoryRowToggleAwake(tab_id);
+            let row_bg = if is_sel {
+                pal.accent_subtle
+            } else if is_hov {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_tab_idle
+            };
+            let row_border = if is_sel {
+                pal.accent
+            } else {
+                pal.border_subtle
+            };
+            draw_round_box(hdc, row_rc, self.layout.scale(8), row_bg, row_border);
+
+            let state_tag = if tab_id == active_id {
+                if tab.keep_awake {
+                    "Active · Awake"
+                } else {
+                    "Active"
+                }
+            } else if self.webview_host.has_retained_controller(tab_id) || tab.keep_awake {
+                "Retained (awake)"
+            } else if tab.is_parked {
+                "Parked"
+            } else {
+                "Blank"
+            };
+
+            let mut t_rc = RECT {
+                left: row_rc.left + self.layout.scale(10),
+                top: row_rc.top + self.layout.scale(3),
+                right: btn_rc.left - self.layout.scale(8),
+                bottom: row_rc.top + self.layout.scale(21),
+            };
+            draw_text_line(
+                hdc,
+                &tab.title,
+                &mut t_rc,
+                self.fonts.ui_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut s_rc = RECT {
+                left: row_rc.left + self.layout.scale(10),
+                top: row_rc.top + self.layout.scale(20),
+                right: btn_rc.left - self.layout.scale(8),
+                bottom: row_rc.bottom - self.layout.scale(2),
+            };
+            draw_text_line(
+                hdc,
+                state_tag,
+                &mut s_rc,
+                self.fonts.small_font,
+                if tab.keep_awake {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+
+            let btn_hov = self.hover_target == HitTarget::MemoryRowToggleAwake(tab_id);
+            let btn_label = if tab.keep_awake { "Park" } else { "Keep awake" };
+            draw_round_box(
+                hdc,
+                btn_rc,
+                self.layout.scale(6),
+                if btn_hov {
+                    pal.bg_btn_hover
+                } else {
+                    pal.bg_card
+                },
+                if btn_hov {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+            let mut b_txt = btn_rc;
+            draw_text_line(
+                hdc,
+                btn_label,
+                &mut b_txt,
+                self.fonts.small_font,
+                pal.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+    }
+
     pub fn open_tab_search(&mut self) {
         self.bookmarks_panel_open = false;
         self.history_panel_open = false;
         self.downloads_panel_open = false;
+        self.memory_panel_open = false;
         self.tab_search_open = !self.tab_search_open;
         if self.tab_search_open {
             self.tab_search_query.clear();
@@ -23702,6 +25207,8 @@ impl BrowserApp {
             Some(self.layout.history_panel_rect)
         } else if self.downloads_panel_open {
             Some(self.layout.downloads_panel_rect)
+        } else if self.memory_panel_open {
+            Some(self.layout.memory_panel_rect)
         } else if self.tab_search_open {
             let width = (self.layout.client_rect.right - self.layout.client_rect.left).max(320);
             let height = (self.layout.client_rect.bottom - self.layout.client_rect.top).max(240);
@@ -23944,6 +25451,8 @@ extern "system" fn library_panel_wnd_proc(
                         app.paint_history_panel(mem_dc);
                     } else if app.downloads_panel_open {
                         app.paint_downloads_panel(mem_dc);
+                    } else if app.memory_panel_open {
+                        app.paint_memory_panel(mem_dc);
                     } else if app.tab_search_open {
                         app.paint_tab_search_panel(mem_dc, fp_rect);
                     }
@@ -24130,6 +25639,7 @@ impl BrowserApp {
             ("History", "Ctrl+H"),
             ("Downloads", "Ctrl+J"),
             ("Settings", "Ctrl+,"),
+            ("Tab & Memory", "Ctrl+Shift+M"),
         ];
 
         for (idx, (label, shortcut)) in items.iter().enumerate() {
@@ -24173,7 +25683,8 @@ impl BrowserApp {
                 0 => draw_icon_bookmark_ribbon(hdc, icon_rc, icon_col, icon_stroke),
                 1 => draw_icon_history(hdc, icon_rc, icon_col, icon_stroke),
                 2 => draw_icon_download(hdc, icon_rc, icon_col, icon_stroke),
-                _ => draw_icon_settings(hdc, icon_rc, icon_col, icon_stroke),
+                3 => draw_icon_settings(hdc, icon_rc, icon_col, icon_stroke),
+                _ => draw_icon_search(hdc, icon_rc, icon_col, icon_stroke),
             }
 
             let sc_w = mul_div(78, dpi, 96);

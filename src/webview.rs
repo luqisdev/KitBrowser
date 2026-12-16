@@ -1,4 +1,5 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
@@ -33,6 +34,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED,
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN, COREWEBVIEW2_DOWNLOAD_STATE,
+    COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_28,
     ICoreWebView2BytesReceivedChangedEventHandler, ICoreWebView2Controller, ICoreWebView2Deferral,
@@ -169,6 +171,7 @@ pub enum WebViewEvent {
         bytes_received: u64,
         total_bytes: Option<u64>,
         result_file_path: String,
+        can_resume: bool,
     },
 }
 
@@ -866,6 +869,7 @@ pub struct WebViewHost {
     env_creating: bool,
     controller_creating_for: Option<(TabId, u64)>,
     live: Option<LiveController>,
+    retained_controllers: HashMap<TabId, LiveController>,
     pending_target: Option<(TabId, u64, String)>,
     user_data_folder: String,
     simulate_unavailable: bool,
@@ -873,6 +877,7 @@ pub struct WebViewHost {
     scroll_restore_enabled: bool,
     early_nav_dispatch: bool,
     next_download_id: Rc<Cell<u64>>,
+    active_downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     permissions: Rc<std::cell::RefCell<crate::permissions::SitePermissionsStore>>,
     blocker: Rc<std::cell::RefCell<crate::blocker::BlockerEngine>>,
     active_page_url: Rc<std::cell::RefCell<Option<String>>>,
@@ -897,6 +902,7 @@ impl WebViewHost {
             env_creating: false,
             controller_creating_for: None,
             live: None,
+            retained_controllers: HashMap::new(),
             pending_target: None,
             user_data_folder,
             simulate_unavailable,
@@ -904,6 +910,7 @@ impl WebViewHost {
             scroll_restore_enabled,
             early_nav_dispatch,
             next_download_id: Rc::new(Cell::new(1)),
+            active_downloads: Rc::new(RefCell::new(HashMap::new())),
             permissions: Rc::new(std::cell::RefCell::new(
                 crate::permissions::SitePermissionsStore::new_unloaded(),
             )),
@@ -982,6 +989,7 @@ impl WebViewHost {
             let (src, title) = live.current_source_and_title();
             if !release_environment
                 && self.reuse_environment
+                && self.retained_controllers.is_empty()
                 && let Some(env) = self.environment.clone()
                 && !self.last_parent_hwnd.is_invalid()
             {
@@ -998,7 +1006,7 @@ impl WebViewHost {
             None
         };
 
-        if release_environment && !self.env_creating {
+        if release_environment && self.retained_controllers.is_empty() && !self.env_creating {
             if let Some(ret) = self.retiring_controller.borrow_mut().take() {
                 ret.close_and_unregister();
             }
@@ -1012,6 +1020,108 @@ impl WebViewHost {
             self.environment = None;
         }
         snapshot
+    }
+
+    pub fn park_or_retain_active_controller(
+        &mut self,
+        keep_awake: bool,
+        release_environment: bool,
+    ) -> Option<(TabId, Option<String>, Option<String>)> {
+        if keep_awake && let Some(live) = self.live.take() {
+            self.pending_target = None;
+            self.controller_creating_for = None;
+            self.live_active_flag.set(false);
+            let tab_id = live.tab_id;
+            let (src, title) = live.current_source_and_title();
+            live.set_visible(false);
+            if let Some(old) = self.retained_controllers.insert(tab_id, live) {
+                old.close_and_unregister();
+            }
+            return Some((tab_id, src, title));
+        }
+        self.close_active_controller(release_environment)
+    }
+
+    pub fn has_retained_controller(&self, tab_id: TabId) -> bool {
+        self.retained_controllers.contains_key(&tab_id)
+    }
+
+    pub fn retained_controller_count(&self) -> usize {
+        self.retained_controllers.len()
+    }
+
+    pub fn activate_retained_controller(&mut self, tab_id: TabId, bounds: RECT) -> bool {
+        let Some(ctrl) = self.retained_controllers.remove(&tab_id) else {
+            return false;
+        };
+        if let Some(prev) = self.live.take() {
+            prev.close_and_unregister();
+        }
+        ctrl.set_bounds_with_visibility(bounds, true);
+        self.live = Some(ctrl);
+        self.live_active_flag.set(true);
+        true
+    }
+
+    pub fn park_retained_tab(
+        &mut self,
+        tab_id: TabId,
+        release_environment_if_idle: bool,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let ctrl = self.retained_controllers.remove(&tab_id)?;
+        let snapshot = ctrl.current_source_and_title();
+        ctrl.close_and_unregister();
+        if release_environment_if_idle
+            && self.live.is_none()
+            && self.retained_controllers.is_empty()
+            && !self.env_creating
+        {
+            if let Some(ret) = self.retiring_controller.borrow_mut().take() {
+                ret.close_and_unregister();
+            }
+            if let Some(anchor) = self.anchor_controller.borrow_mut().take() {
+                unsafe {
+                    let _ = anchor.SetIsVisible(false);
+                    let _ = anchor.Close();
+                }
+            }
+            self.anchor_creating.set(false);
+            self.environment = None;
+        }
+        Some(snapshot)
+    }
+
+    pub fn close_all_retained_controllers(&mut self) {
+        for (_, ctrl) in self.retained_controllers.drain() {
+            ctrl.close_and_unregister();
+        }
+    }
+
+    pub fn pause_download(&self, download_id: u64) -> Result<(), String> {
+        let guard = self.active_downloads.borrow();
+        let Some(op) = guard.get(&download_id) else {
+            return Err("Download operation is no longer active.".to_string());
+        };
+        unsafe { op.Pause().map_err(|e| format!("Pause failed: {e}")) }
+    }
+
+    pub fn resume_download(&self, download_id: u64) -> Result<bool, String> {
+        let guard = self.active_downloads.borrow();
+        let Some(op) = guard.get(&download_id) else {
+            return Err("Download operation is no longer available.".to_string());
+        };
+        unsafe {
+            let mut can_resume = windows_core::BOOL(0);
+            if op.CanResume(&mut can_resume).is_err() || !can_resume.as_bool() {
+                return Ok(false);
+            }
+            op.Resume().map_err(|e| format!("Resume failed: {e}"))?;
+            Ok(true)
+        }
+    }
+
+    pub fn remove_download_operation(&self, download_id: u64) {
+        self.active_downloads.borrow_mut().remove(&download_id);
     }
 
     fn ensure_session_anchor_controller(&self, hwnd: HWND, env: &ICoreWebView2Environment) {
@@ -1367,6 +1477,7 @@ impl WebViewHost {
                 tab_id,
                 epoch,
                 Rc::clone(&self.next_download_id),
+                Rc::clone(&self.active_downloads),
                 Rc::clone(&sink),
             );
             let web_resource_token = register_web_resource_requested(
@@ -1493,6 +1604,7 @@ impl WebViewHost {
             tab_id,
             epoch,
             Rc::clone(&self.next_download_id),
+            Rc::clone(&self.active_downloads),
             Rc::clone(&sink),
         );
         let web_resource_token = register_web_resource_requested(
@@ -2156,6 +2268,7 @@ fn register_download_starting(
     tab_id: TabId,
     epoch: u64,
     next_download_id: Rc<Cell<u64>>,
+    active_downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     sink: EventSink,
 ) -> Option<i64> {
     let Ok(wv4) = webview.cast::<ICoreWebView2_4>() else {
@@ -2176,6 +2289,9 @@ fn register_download_starting(
                     };
                     let download_id = next_download_id.get();
                     next_download_id.set(download_id.wrapping_add(1));
+                    active_downloads
+                        .borrow_mut()
+                        .insert(download_id, operation.clone());
 
                     let mut uri_pwstr = windows_core::PWSTR::null();
                     let uri = if operation.Uri(&mut uri_pwstr).is_ok() {
@@ -2215,6 +2331,7 @@ fn register_download_starting(
                     let _ = operation.add_BytesReceivedChanged(&bytes_handler, &mut bytes_token);
 
                     let sink_state = Rc::clone(&sink);
+                    let active_downloads_state = Rc::clone(&active_downloads);
                     let state_handler: ICoreWebView2StateChangedEventHandler =
                         StateChangedEventHandler::create(Box::new(move |sender, _args| {
                             if let Some(op) = sender {
@@ -2222,6 +2339,16 @@ fn register_download_starting(
                                 let _ = op.State(&mut st);
                                 let mut ir = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
                                 let _ = op.InterruptReason(&mut ir);
+                                let mut can_resume_bool = windows_core::BOOL(0);
+                                let can_resume = op.CanResume(&mut can_resume_bool).is_ok()
+                                    && can_resume_bool.as_bool();
+                                if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED
+                                    || (st == COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED
+                                        && !can_resume
+                                        && ir != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED)
+                                {
+                                    active_downloads_state.borrow_mut().remove(&download_id);
+                                }
                                 let (bytes_received, total_bytes) =
                                     read_download_operation_progress(&op);
                                 let mut rpath_pwstr = windows_core::PWSTR::null();
@@ -2240,6 +2367,7 @@ fn register_download_starting(
                                     bytes_received,
                                     total_bytes,
                                     result_file_path,
+                                    can_resume,
                                 });
                             }
                             Ok(())

@@ -411,3 +411,102 @@ pub fn query_process_image_name(pid: u32) -> Option<String> {
         )
     }
 }
+
+/// Samples private memory (PrivateUsage / commit charge) in bytes for KitBrowser host
+/// and all descendant `msedgewebview2.exe` processes in its process tree.
+/// Returns `(host_bytes, webview2_bytes, webview2_process_count)`.
+pub fn sample_kitbrowser_and_webview2_memory() -> (u64, u64, usize) {
+    use std::collections::{HashMap, HashSet};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+
+    let mut host_bytes = 0u64;
+    let mut wv2_bytes = 0u64;
+    let mut wv2_count = 0usize;
+
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&raw mut pmc).cast::<PROCESS_MEMORY_COUNTERS>(),
+            pmc.cb,
+        )
+        .is_ok()
+        {
+            host_bytes = (pmc.PrivateUsage as u64).max(pmc.WorkingSetSize as u64);
+        }
+
+        let self_pid = GetCurrentProcessId();
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (host_bytes, 0, 0);
+        };
+        let mut children_map: HashMap<u32, Vec<(u32, String)>> = HashMap::new();
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
+                children_map
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push((entry.th32ProcessID, exe));
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+
+        let mut stack = vec![self_pid];
+        let mut visited = HashSet::new();
+        visited.insert(self_pid);
+        while let Some(pid) = stack.pop() {
+            if let Some(kids) = children_map.get(&pid) {
+                for (kid_pid, exe) in kids {
+                    if !visited.insert(*kid_pid) {
+                        continue;
+                    }
+                    stack.push(*kid_pid);
+                    if exe == "msedgewebview2.exe"
+                        && let Ok(h) = OpenProcess(
+                            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                            false,
+                            *kid_pid,
+                        )
+                    {
+                        let mut kpmc = PROCESS_MEMORY_COUNTERS_EX {
+                            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                            ..Default::default()
+                        };
+                        if GetProcessMemoryInfo(
+                            h,
+                            (&raw mut kpmc).cast::<PROCESS_MEMORY_COUNTERS>(),
+                            kpmc.cb,
+                        )
+                        .is_ok()
+                        {
+                            wv2_bytes += (kpmc.PrivateUsage as u64).max(kpmc.WorkingSetSize as u64);
+                            wv2_count += 1;
+                        }
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        }
+    }
+
+    (host_bytes, wv2_bytes, wv2_count)
+}

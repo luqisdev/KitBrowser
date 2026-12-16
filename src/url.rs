@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::settings::SearchEngine;
+use crate::settings::{CustomSearchEngine, SearchEngine};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NavigationAction {
@@ -43,6 +43,20 @@ pub fn classify_user_input_with_engine(
     prefer_search: bool,
     search_engine: SearchEngine,
 ) -> NavigationAction {
+    classify_user_input_with_engines(raw, prefer_search, search_engine, &[])
+}
+
+pub fn format_custom_search_url(url_template: &str, query: &str) -> String {
+    let encoded = encode_query_component(query);
+    url_template.replace("{query}", &encoded)
+}
+
+pub fn classify_user_input_with_engines(
+    raw: &str,
+    prefer_search: bool,
+    search_engine: SearchEngine,
+    custom_engines: &[CustomSearchEngine],
+) -> NavigationAction {
     let search_template = search_engine.query_url_template();
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:newtab") {
@@ -79,6 +93,20 @@ pub fn classify_user_input_with_engine(
 
     if !prefer_search && looks_like_bare_host_or_url(trimmed) {
         return NavigationAction::NavigateUrl(format!("https://{trimmed}"));
+    }
+
+    if let Some((first_word, rest)) = trimmed.split_once(char::is_whitespace) {
+        let query_rest = rest.trim();
+        if !query_rest.is_empty()
+            && let Some(engine) = custom_engines
+                .iter()
+                .find(|e| e.keyword.eq_ignore_ascii_case(first_word))
+        {
+            return NavigationAction::SearchQuery {
+                query: query_rest.to_string(),
+                url: format_custom_search_url(&engine.url_template, query_rest),
+            };
+        }
     }
 
     NavigationAction::SearchQuery {
@@ -223,6 +251,55 @@ mod tests {
                 SearchEngine::Google
             ),
             NavigationAction::NavigateUrl("https://example.org/docs?q=1".to_string())
+        );
+    }
+
+    #[test]
+    fn test_custom_search_engine_keyword_matching() {
+        let engines = vec![
+            CustomSearchEngine {
+                name: "YouTube".to_string(),
+                keyword: "yt".to_string(),
+                url_template: "https://www.youtube.com/results?search_query={query}".to_string(),
+            },
+            CustomSearchEngine {
+                name: "Wikipedia".to_string(),
+                keyword: "wiki".to_string(),
+                url_template: "https://en.wikipedia.org/w/index.php?search={query}".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            classify_user_input_with_engines("yt rust lang", false, SearchEngine::Bing, &engines),
+            NavigationAction::SearchQuery {
+                query: "rust lang".to_string(),
+                url: "https://www.youtube.com/results?search_query=rust+lang".to_string(),
+            }
+        );
+        assert_eq!(
+            classify_user_input_with_engines("WIKI   WebView2", true, SearchEngine::Bing, &engines),
+            NavigationAction::SearchQuery {
+                query: "WebView2".to_string(),
+                url: "https://en.wikipedia.org/w/index.php?search=WebView2".to_string(),
+            }
+        );
+        // Normal query without keyword still uses default engine
+        assert_eq!(
+            classify_user_input_with_engines("rust lang", false, SearchEngine::Bing, &engines),
+            NavigationAction::SearchQuery {
+                query: "rust lang".to_string(),
+                url: "https://www.bing.com/search?q=rust+lang".to_string(),
+            }
+        );
+        // Direct URL still navigates directly
+        assert_eq!(
+            classify_user_input_with_engines(
+                "https://yt.example.com",
+                false,
+                SearchEngine::Bing,
+                &engines
+            ),
+            NavigationAction::NavigateUrl("https://yt.example.com".to_string())
         );
     }
 }

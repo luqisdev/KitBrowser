@@ -31,6 +31,8 @@ pub enum DownloadStatus {
     PromptingSaveAs,
     /// Transfer is actively receiving bytes through WebView2's download pipeline.
     InProgress,
+    /// Transfer is paused by the user and may be resumed if `can_resume` is true.
+    Paused,
     /// Transfer completed and the destination file was written.
     Completed,
     /// Transfer was explicitly canceled by the user.
@@ -44,6 +46,7 @@ impl DownloadStatus {
         match self {
             Self::PromptingSaveAs => "PROMPTING",
             Self::InProgress => "IN_PROGRESS",
+            Self::Paused => "PAUSED",
             Self::Completed => "COMPLETED",
             Self::Canceled => "CANCELED",
             Self::Interrupted => "INTERRUPTED",
@@ -54,6 +57,7 @@ impl DownloadStatus {
         match tag.trim() {
             "PROMPTING" => Some(Self::PromptingSaveAs),
             "IN_PROGRESS" => Some(Self::InProgress),
+            "PAUSED" => Some(Self::Paused),
             "COMPLETED" => Some(Self::Completed),
             "CANCELED" => Some(Self::Canceled),
             "INTERRUPTED" => Some(Self::Interrupted),
@@ -62,7 +66,10 @@ impl DownloadStatus {
     }
 
     pub fn is_active(self) -> bool {
-        matches!(self, Self::PromptingSaveAs | Self::InProgress)
+        matches!(
+            self,
+            Self::PromptingSaveAs | Self::InProgress | Self::Paused
+        )
     }
 }
 
@@ -80,6 +87,7 @@ pub struct DownloadEntry {
     pub total_bytes: Option<u64>,
     pub interrupt_reason: String,
     pub started_unix_ms: u64,
+    pub can_resume: bool,
 }
 
 impl DownloadEntry {
@@ -438,6 +446,13 @@ pub fn format_download_progress_label(entry: &DownloadEntry) -> String {
     match entry.status {
         DownloadStatus::PromptingSaveAs => format!("Choose destination · {progress_part}"),
         DownloadStatus::InProgress => format!("Downloading · {progress_part}"),
+        DownloadStatus::Paused => {
+            if entry.can_resume {
+                format!("Paused · {progress_part}")
+            } else {
+                format!("Paused (Cannot resume) · {progress_part}")
+            }
+        }
         DownloadStatus::Completed => {
             if entry.completed_file_exists_on_disk() {
                 format!("Completed · {progress_part}")
@@ -846,6 +861,7 @@ pub fn parse_downloads_str(content: &str) -> DownloadsLoadOutcome {
             total_bytes,
             interrupt_reason: reason_s.trim().to_string(),
             started_unix_ms,
+            can_resume: false,
         });
     }
 
@@ -985,6 +1001,7 @@ impl DownloadStore {
                 total_bytes,
                 interrupt_reason: "NONE".to_string(),
                 started_unix_ms,
+                can_resume: false,
             },
         );
         if self.entries.len() > MAX_DOWNLOADS_ENTRIES {
@@ -1058,6 +1075,18 @@ impl DownloadStore {
             interrupt_reason.trim().to_string()
         };
         self.dirty = true;
+        true
+    }
+
+    pub fn update_download_can_resume(&mut self, download_id: u64, can_resume: bool) -> bool {
+        let Some(idx) = self.find_index_by_download_id(download_id) else {
+            return false;
+        };
+        let entry = &mut self.entries[idx];
+        if entry.can_resume == can_resume {
+            return false;
+        }
+        entry.can_resume = can_resume;
         true
     }
 
@@ -1268,6 +1297,38 @@ mod tests {
         }
         assert_eq!(reloaded.len(), MAX_DOWNLOADS_ENTRIES);
         assert_eq!(reloaded.entries()[0].file_name, "file_140.bin");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_paused_download_and_can_resume() {
+        let mut store = DownloadStore::new_unloaded();
+        let tmp_dir = std::env::temp_dir().join("kitbw_test_paused_dl");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        store.insert_started_in_memory(
+            &tmp_dir,
+            77,
+            "https://example.com/archive.zip",
+            "archive.zip",
+            &tmp_dir.join("archive.zip").to_string_lossy(),
+            DownloadStatus::InProgress,
+            512,
+            Some(1024),
+            1_700_000_000_000,
+        );
+        assert!(store.update_download_can_resume(77, true));
+        assert!(store.update_state(77, DownloadStatus::Paused, 512, Some(1024), ""));
+        assert!(store.entries()[0].status.is_active());
+        assert!(store.entries()[0].can_resume);
+        assert!(format_download_progress_label(&store.entries()[0]).starts_with("Paused · "));
+
+        // Shutdown serialization turns active/paused downloads into INTERRUPTED
+        let serialized = serialize_downloads(store.entries());
+        assert!(serialized.contains("\tINTERRUPTED\t"));
+        assert!(serialized.contains("USER_SHUTDOWN"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
