@@ -631,6 +631,9 @@ pub struct TabRecord {
     pub last_active_seq: u64,
     pub saved_scroll: Option<SavedScrollPosition>,
     pub saved_media: Option<SavedMediaCheckpoint>,
+    pub active_nav_id: Option<u64>,
+    pub superseded_nav_id: Option<u64>,
+    pub awaiting_reload_nav: bool,
     pub history: TabNavigationHistory,
 }
 
@@ -652,6 +655,9 @@ impl TabRecord {
             last_active_seq: 0,
             saved_scroll: None,
             saved_media: None,
+            active_nav_id: None,
+            superseded_nav_id: None,
+            awaiting_reload_nav: false,
             history: TabNavigationHistory::new(MAX_TAB_HISTORY_ENTRIES),
         }
     }
@@ -673,12 +679,51 @@ impl TabRecord {
             last_active_seq: 0,
             saved_scroll: None,
             saved_media: None,
+            active_nav_id: None,
+            superseded_nav_id: None,
+            awaiting_reload_nav: false,
             history: TabNavigationHistory::new(MAX_TAB_HISTORY_ENTRIES),
         }
     }
 
     pub fn is_settings_tab(&self) -> bool {
         self.visual_state == TabVisualState::Settings && self.pending_url.is_none()
+    }
+
+    pub fn begin_reload_nav_tracking(&mut self) {
+        self.superseded_nav_id = self.active_nav_id;
+        self.active_nav_id = None;
+        self.awaiting_reload_nav = true;
+    }
+
+    pub fn note_navigation_starting(&mut self, navigation_id: u64) {
+        self.active_nav_id = if navigation_id != 0 {
+            Some(navigation_id)
+        } else {
+            None
+        };
+        self.awaiting_reload_nav = false;
+    }
+
+    pub fn should_ignore_navigation_completed(
+        &self,
+        navigation_id: u64,
+        is_success: bool,
+        web_error_status: i32,
+    ) -> bool {
+        if navigation_id != 0 && self.superseded_nav_id == Some(navigation_id) {
+            return true;
+        }
+        if navigation_id != 0 && self.active_nav_id.is_some_and(|cur| cur != navigation_id) {
+            return true;
+        }
+        if self.awaiting_reload_nav
+            && !is_success
+            && (web_error_status == 9 || web_error_status == 14)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn copyable_http_url(&self) -> Option<&str> {
@@ -2006,5 +2051,27 @@ mod tests {
         mgr.load_workspace_state(ws1_tabs, ws1_groups, ws1_idx);
         assert_eq!(mgr.tabs().len(), 4);
         assert!(mgr.tabs()[1].is_parked);
+    }
+
+    #[test]
+    fn test_superseded_navigation_id_cannot_overwrite_reload() {
+        let mut tab = TabRecord::new_blank(1);
+        tab.note_navigation_starting(101);
+        assert!(!tab.should_ignore_navigation_completed(101, true, 0));
+
+        // User triggers reload while nav 101 was active
+        tab.begin_reload_nav_tracking();
+        // Aborted pre-reload callback before new NavigationStarting arrives
+        assert!(tab.should_ignore_navigation_completed(101, false, 9));
+        assert!(tab.should_ignore_navigation_completed(0, false, 14));
+
+        // New reload NavigationStarting arrives with id 102
+        tab.note_navigation_starting(102);
+        // Stale completion for 101 must be ignored
+        assert!(tab.should_ignore_navigation_completed(101, false, 9));
+        assert!(tab.should_ignore_navigation_completed(101, true, 0));
+        // Latest reload 102 is accepted
+        assert!(!tab.should_ignore_navigation_completed(102, true, 0));
+        assert!(!tab.should_ignore_navigation_completed(102, false, 7));
     }
 }

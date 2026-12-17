@@ -11,7 +11,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::pwstr_from_str;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     Arc, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, CreateCompatibleBitmap,
@@ -162,21 +162,21 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-// Refreshed Graphite palette: cool charcoal canvas, softly lifted surfaces, soft lavender accent.
-const COL_BG_TAB_STRIP: COLORREF = rgb(0x0E, 0x0F, 0x14);
-const COL_BG_TAB_IDLE: COLORREF = rgb(0x15, 0x17, 0x1E);
-const COL_BG_TAB_HOVER: COLORREF = rgb(0x20, 0x23, 0x2E);
-const COL_BG_TAB_ACTIVE: COLORREF = rgb(0x1A, 0x1C, 0x24);
-const COL_BG_NAV_BAR: COLORREF = rgb(0x1A, 0x1C, 0x24);
-const COL_BG_INPUT: COLORREF = rgb(0x13, 0x15, 0x1B);
-const COL_BG_CANVAS: COLORREF = rgb(0x12, 0x13, 0x18);
-const COL_BG_CARD: COLORREF = rgb(0x23, 0x26, 0x31);
-const COL_BG_BTN_HOVER: COLORREF = rgb(0x2C, 0x30, 0x3E);
-const COL_BG_BTN_PRESSED: COLORREF = rgb(0x16, 0x18, 0x20);
-const COL_BORDER_SUBTLE: COLORREF = rgb(0x2B, 0x2E, 0x3B);
-const COL_BORDER_ACTIVE: COLORREF = rgb(0x3E, 0x42, 0x54);
+// Smoked Graphite palette: cool charcoal glass surfaces, soft lavender accent.
+const COL_BG_TAB_STRIP: COLORREF = rgb(0x14, 0x15, 0x1C);
+const COL_BG_TAB_IDLE: COLORREF = rgb(0x1D, 0x1F, 0x29);
+const COL_BG_TAB_HOVER: COLORREF = rgb(0x27, 0x2A, 0x37);
+const COL_BG_TAB_ACTIVE: COLORREF = rgb(0x42, 0x3A, 0x61);
+const COL_BG_NAV_BAR: COLORREF = rgb(0x1B, 0x1D, 0x27);
+const COL_BG_INPUT: COLORREF = rgb(0x22, 0x24, 0x30);
+const COL_BG_CANVAS: COLORREF = rgb(0x12, 0x13, 0x1A);
+const COL_BG_CARD: COLORREF = rgb(0x20, 0x22, 0x2D);
+const COL_BG_BTN_HOVER: COLORREF = rgb(0x2C, 0x2F, 0x3E);
+const COL_BG_BTN_PRESSED: COLORREF = rgb(0x18, 0x1A, 0x22);
+const COL_BORDER_SUBTLE: COLORREF = rgb(0x30, 0x33, 0x44);
+const COL_BORDER_ACTIVE: COLORREF = rgb(0x6D, 0x63, 0x9C);
 const COL_ACCENT: COLORREF = rgb(0xB6, 0xA9, 0xF5);
-const COL_ACCENT_SUBTLE: COLORREF = rgb(0x2B, 0x27, 0x40);
+const COL_ACCENT_SUBTLE: COLORREF = rgb(0x34, 0x2E, 0x52);
 const COL_WARN_NOMATCH: COLORREF = rgb(0xF2, 0x8B, 0x8B);
 const COL_TEXT_PRIMARY: COLORREF = rgb(0xEE, 0xF0, 0xF6);
 const COL_TEXT_SECONDARY: COLORREF = rgb(0xA5, 0xAD, 0xBF);
@@ -267,6 +267,9 @@ enum HitTarget {
     TabClose(TabId),
     TabGroupChip(crate::tabs::TabGroupId),
     WorkspaceButton,
+    CaptionMin,
+    CaptionMax,
+    CaptionClose,
     TabOverflowPrevButton,
     TabOverflowNextButton,
     NewTabButton,
@@ -360,6 +363,9 @@ enum HitTarget {
     SettingsRemoveCustomEngineButton(usize),
     SettingsNetworkVpnButton,
     SettingsNetworkDnsButton,
+    LeftRailTabsButton,
+    LeftRailBookmarksButton,
+    LeftRailDownloadsButton,
     MemoryPanelCloseButton,
     MemoryRowSwitch(TabId),
     MemoryRowToggleAwake(TabId),
@@ -436,7 +442,15 @@ struct LayoutMetrics {
     dpi: u32,
     client_rect: RECT,
     tab_strip_rect: RECT,
+    tab_logo_rect: RECT,
     workspace_btn_rect: RECT,
+    caption_min_rect: RECT,
+    caption_max_rect: RECT,
+    caption_close_rect: RECT,
+    left_rail_rect: RECT,
+    left_rail_tabs_rect: RECT,
+    left_rail_bookmarks_rect: RECT,
+    left_rail_downloads_rect: RECT,
     nav_bar_rect: RECT,
     bookmarks_bar_rect: RECT,
     bookmarks_bar_items: Vec<(usize, RECT)>,
@@ -629,7 +643,7 @@ fn create_segoe_font(height: i32, weight: i32) -> HFONT {
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             Default::default(),
-            Default::default(),
+            windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
             Default::default(),
             w!("Segoe UI"),
         )
@@ -687,11 +701,26 @@ pub struct BrowserApp {
     pub download_save_as_edit: HWND,
     pub settings_search_edit: HWND,
     pub input_brush: HBRUSH,
+    addr_edit_bg_color: COLORREF,
+    addr_edit_brush: HBRUSH,
+    addr_edit_key: (i32, i32, u32, u32),
+    search_edit_bg_color: COLORREF,
+    search_edit_brush: HBRUSH,
+    search_edit_key: (i32, i32, u32, u32),
+    st_search_edit_bg_color: COLORREF,
+    st_search_edit_brush: HBRUSH,
+    st_search_edit_key: (i32, i32, u32, u32),
     backbuf_dc: HDC,
     backbuf_bmp: HBITMAP,
     backbuf_old_bmp: HGDIOBJ,
     backbuf_w: i32,
     backbuf_h: i32,
+    backdrop_dc: HDC,
+    backdrop_bmp: HBITMAP,
+    backdrop_old_bmp: HGDIOBJ,
+    backdrop_w: i32,
+    backdrop_h: i32,
+    backdrop_theme: BrowserTheme,
     fonts: FontSet,
     layout: LayoutMetrics,
     pub tabs: TabManager,
@@ -765,6 +794,11 @@ pub struct BrowserApp {
     browser_menu_hover: Option<usize>,
     browser_menu_pressed: Option<usize>,
     browser_menu_class_registered: bool,
+    workspace_menu_hwnd: HWND,
+    workspace_menu_class_registered: bool,
+    workspace_menu_open: bool,
+    workspace_menu_hover: Option<usize>,
+    workspace_menu_focus_idx: usize,
     library_panel_hwnd: HWND,
     library_panel_class_registered: bool,
     is_fullscreen: bool,
@@ -1137,11 +1171,26 @@ impl BrowserApp {
             download_save_as_edit: HWND::default(),
             settings_search_edit: HWND::default(),
             input_brush,
+            addr_edit_bg_color: COLORREF(0),
+            addr_edit_brush: HBRUSH::default(),
+            addr_edit_key: (0, 0, 0, 0),
+            search_edit_bg_color: COLORREF(0),
+            search_edit_brush: HBRUSH::default(),
+            search_edit_key: (0, 0, 0, 0),
+            st_search_edit_bg_color: COLORREF(0),
+            st_search_edit_brush: HBRUSH::default(),
+            st_search_edit_key: (0, 0, 0, 0),
             backbuf_dc: HDC::default(),
             backbuf_bmp: HBITMAP::default(),
             backbuf_old_bmp: HGDIOBJ::default(),
             backbuf_w: 0,
             backbuf_h: 0,
+            backdrop_dc: HDC::default(),
+            backdrop_bmp: HBITMAP::default(),
+            backdrop_old_bmp: HGDIOBJ::default(),
+            backdrop_w: 0,
+            backdrop_h: 0,
+            backdrop_theme: BrowserTheme::Graphite,
             fonts,
             layout: LayoutMetrics {
                 dpi: 96,
@@ -1224,6 +1273,11 @@ impl BrowserApp {
             browser_menu_hover: None,
             browser_menu_pressed: None,
             browser_menu_class_registered: false,
+            workspace_menu_hwnd: HWND::default(),
+            workspace_menu_class_registered: false,
+            workspace_menu_open: false,
+            workspace_menu_hover: None,
+            workspace_menu_focus_idx: 0,
             library_panel_hwnd: HWND::default(),
             library_panel_class_registered: false,
             is_fullscreen: false,
@@ -1541,6 +1595,93 @@ impl BrowserApp {
                 app.on_dpi_changed(new_dpi, *suggested);
                 LRESULT(0)
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE => {
+                if wparam.0 != 0 && !app.is_fullscreen {
+                    let params = unsafe {
+                        &mut *(lparam.0
+                            as *mut windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS)
+                    };
+                    let orig_top = params.rgrc[0].top;
+                    let _ = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                    let maximized = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
+                    };
+                    let top_inset = if maximized {
+                        unsafe {
+                            windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(
+                                windows::Win32::UI::WindowsAndMessaging::SM_CYSIZEFRAME,
+                                dpi,
+                            ) + windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(
+                                windows::Win32::UI::WindowsAndMessaging::SM_CXPADDEDBORDER,
+                                dpi,
+                            )
+                        }
+                    } else {
+                        0
+                    };
+                    params.rgrc[0].top = orig_top + top_inset;
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_NCHITTEST => {
+                if !app.is_fullscreen {
+                    let def_ht = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    if def_ht.0 == windows::Win32::UI::WindowsAndMessaging::HTCLIENT as isize {
+                        let screen_pt = POINT {
+                            x: (lparam.0 & 0xFFFF) as i16 as i32,
+                            y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                        };
+                        let mut win_rc = RECT::default();
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                                hwnd,
+                                &mut win_rc,
+                            );
+                        }
+                        let maximized = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
+                        };
+                        if !maximized {
+                            let border_y = app.layout.scale(5).max(4);
+                            let border_x = app.layout.scale(8).max(6);
+                            if screen_pt.y < win_rc.top + border_y {
+                                if screen_pt.x < win_rc.left + border_x {
+                                    return LRESULT(
+                                        windows::Win32::UI::WindowsAndMessaging::HTTOPLEFT as isize,
+                                    );
+                                }
+                                if screen_pt.x >= win_rc.right - border_x {
+                                    return LRESULT(
+                                        windows::Win32::UI::WindowsAndMessaging::HTTOPRIGHT
+                                            as isize,
+                                    );
+                                }
+                                return LRESULT(
+                                    windows::Win32::UI::WindowsAndMessaging::HTTOP as isize,
+                                );
+                            }
+                        }
+                        let mut client_pt = screen_pt;
+                        unsafe {
+                            let _ =
+                                windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut client_pt);
+                        }
+                        if pt_in_rect(app.layout.tab_strip_rect, client_pt)
+                            && matches!(app.hit_test(client_pt), HitTarget::None)
+                        {
+                            return LRESULT(
+                                windows::Win32::UI::WindowsAndMessaging::HTCAPTION as isize,
+                            );
+                        }
+                    }
+                    def_ht
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 app.on_paint();
@@ -1548,11 +1689,24 @@ impl BrowserApp {
             }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut _);
-                let brush = app.input_brush;
+                let edit_hwnd = HWND(lparam.0 as *mut _);
                 let pal = app.palette();
+                let (bk_col, brush) =
+                    if edit_hwnd == app.address_edit && !app.addr_edit_brush.is_invalid() {
+                        (app.addr_edit_bg_color, app.addr_edit_brush)
+                    } else if edit_hwnd == app.search_edit && !app.search_edit_brush.is_invalid() {
+                        (app.search_edit_bg_color, app.search_edit_brush)
+                    } else if edit_hwnd == app.settings_search_edit
+                        && !app.st_search_edit_brush.is_invalid()
+                    {
+                        (app.st_search_edit_bg_color, app.st_search_edit_brush)
+                    } else {
+                        (pal.bg_input, app.input_brush)
+                    };
                 unsafe {
                     SetTextColor(hdc, pal.text_primary);
-                    SetBkColor(hdc, pal.bg_input);
+                    SetBkColor(hdc, bk_col);
+                    let _ = windows::Win32::Graphics::Gdi::SetBrushOrgEx(hdc, 0, 0, None);
                 }
                 LRESULT(brush.0 as isize)
             }
@@ -1659,7 +1813,7 @@ impl BrowserApp {
         }
         self.fonts = FontSet::create_for_dpi(dpi);
 
-        // Enable Windows 11 / 10 dark titlebar chrome
+        // Enable Windows 11 / 10 dark titlebar chrome + DWM backdrop when supported and transparency is enabled
         unsafe {
             let dark: i32 = 1;
             let _ = DwmSetWindowAttribute(
@@ -1667,6 +1821,41 @@ impl BrowserApp {
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&raw const dark).cast(),
                 std::mem::size_of::<i32>() as u32,
+            );
+            if windows_transparency_enabled() {
+                let backdrop: i32 = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic) with graceful fallback on unsupported OS
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(38),
+                    (&raw const backdrop).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+            let corner_pref: i32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                (&raw const corner_pref).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            let margins = windows::Win32::UI::Controls::MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             );
         }
 
@@ -2242,14 +2431,55 @@ impl BrowserApp {
             }
         }
         let st_panel_top = panel_top + panel_h + hx_panel_h + dl_panel_h;
-        self.layout.settings_panel_rect = RECT {
+        let rail_w = if !self.is_fullscreen && width >= self.layout.scale(480) {
+            self.layout.scale(46)
+        } else {
+            0
+        };
+        self.layout.left_rail_rect = RECT {
             left: 0,
+            top: st_panel_top,
+            right: rail_w,
+            bottom: height,
+        };
+        if rail_w > 0 {
+            let btn_sz = self.layout.scale(34);
+            let bx = (rail_w - btn_sz) / 2;
+            let mut by = st_panel_top + self.layout.scale(14);
+            let bgap = self.layout.scale(10);
+            self.layout.left_rail_tabs_rect = RECT {
+                left: bx,
+                top: by,
+                right: bx + btn_sz,
+                bottom: by + btn_sz,
+            };
+            by += btn_sz + bgap;
+            self.layout.left_rail_bookmarks_rect = RECT {
+                left: bx,
+                top: by,
+                right: bx + btn_sz,
+                bottom: by + btn_sz,
+            };
+            by += btn_sz + bgap;
+            self.layout.left_rail_downloads_rect = RECT {
+                left: bx,
+                top: by,
+                right: bx + btn_sz,
+                bottom: by + btn_sz,
+            };
+        } else {
+            self.layout.left_rail_tabs_rect = RECT::default();
+            self.layout.left_rail_bookmarks_rect = RECT::default();
+            self.layout.left_rail_downloads_rect = RECT::default();
+        }
+        self.layout.settings_panel_rect = RECT {
+            left: rail_w,
             top: st_panel_top,
             right: width,
             bottom: st_panel_top + st_panel_h,
         };
         self.layout.content_rect = RECT {
-            left: 0,
+            left: rail_w,
             top: st_panel_top + st_panel_h,
             right: width,
             bottom: height,
@@ -2337,6 +2567,15 @@ impl BrowserApp {
         let tab_gap = self.layout.scale(4);
         let active_idx = self.tabs.active_index();
 
+        let logo_sz = self.layout.scale(22);
+        let logo_y = tab_top + ((tab_bottom - tab_top) - logo_sz) / 2;
+        self.layout.tab_logo_rect = RECT {
+            left: pad_x,
+            top: logo_y,
+            right: pad_x + logo_sz,
+            bottom: logo_y + logo_sz,
+        };
+        let ws_left = self.layout.tab_logo_rect.right + self.layout.scale(8);
         let ws_name = self
             .workspaces
             .get(self.active_workspace_idx)
@@ -2346,9 +2585,9 @@ impl BrowserApp {
         let ws_btn_w = (self.layout.scale(30) + ws_chars * self.layout.scale(6))
             .clamp(self.layout.scale(62), self.layout.scale(116));
         self.layout.workspace_btn_rect = RECT {
-            left: pad_x,
+            left: ws_left,
             top: nb_top,
-            right: pad_x + ws_btn_w,
+            right: ws_left + ws_btn_w,
             bottom: nb_top + new_btn_size,
         };
         let tabs_start_x = self.layout.workspace_btn_rect.right + self.layout.scale(6);
@@ -2393,11 +2632,46 @@ impl BrowserApp {
             .map(|(_, _, cw)| *cw + tab_gap)
             .sum();
 
+        let cap_w = if self.is_fullscreen {
+            0
+        } else {
+            self.layout.scale(42)
+        };
+        if cap_w > 0 {
+            self.layout.caption_close_rect = RECT {
+                left: width - cap_w,
+                top: 0,
+                right: width,
+                bottom: tab_h,
+            };
+            self.layout.caption_max_rect = RECT {
+                left: width - cap_w * 2,
+                top: 0,
+                right: width - cap_w,
+                bottom: tab_h,
+            };
+            self.layout.caption_min_rect = RECT {
+                left: width - cap_w * 3,
+                top: 0,
+                right: width - cap_w * 2,
+                bottom: tab_h,
+            };
+        } else {
+            self.layout.caption_min_rect = RECT::default();
+            self.layout.caption_max_rect = RECT::default();
+            self.layout.caption_close_rect = RECT::default();
+        }
+        let tab_area_right = if cap_w > 0 {
+            self.layout.caption_min_rect.left
+        } else {
+            width
+        };
+
         let total_tabs = visible_tab_indices.len().max(1);
         let max_tab_w = self.layout.scale(208);
         let pref_min_tab_w = self.layout.scale(116);
         let non_overflow_avail =
-            (width - tabs_start_x - pad_x - new_btn_size - self.layout.scale(6))
+            (tab_area_right - tabs_start_x - pad_x - new_btn_size - self.layout.scale(6))
                 .max(self.layout.scale(64));
         let non_overflow_tabs_avail =
             (non_overflow_avail - total_chip_w).max(self.layout.scale(64));
@@ -2470,10 +2744,11 @@ impl BrowserApp {
                 cursor_x += anim_w + tab_gap;
             }
 
-            let raw_nb_left = (cursor_x + self.layout.scale(2)).min(width - pad_x - new_btn_size);
+            let raw_nb_left =
+                (cursor_x + self.layout.scale(2)).min(tab_area_right - pad_x - new_btn_size);
             let nb_left = self
                 .animated_new_tab_btn_x(raw_nb_left)
-                .clamp(pad_x, (width - pad_x - new_btn_size).max(pad_x));
+                .clamp(pad_x, (tab_area_right - pad_x - new_btn_size).max(pad_x));
             self.layout.new_tab_btn_rect = RECT {
                 left: nb_left,
                 top: nb_top,
@@ -2482,7 +2757,7 @@ impl BrowserApp {
             };
         } else {
             self.layout.tab_strip_overflowing = true;
-            let right_edge = width - pad_x;
+            let right_edge = tab_area_right - pad_x;
             let ov_btn_w = self.layout.scale(24);
             let ov_gap = self.layout.scale(4);
             let badge_w = if width < self.layout.scale(460) {
@@ -3389,12 +3664,16 @@ impl BrowserApp {
                     };
                     cy += cat_h + cat_gap;
                 }
-                let pane_left = self.layout.st_sidebar_rect.right + self.layout.scale(20);
-                let pane_right = (pane_left + self.layout.scale(720)).min(content.right - pad);
+                let pane_avail = (content.right - pad)
+                    - (self.layout.st_sidebar_rect.right + self.layout.scale(24));
+                let pane_w = pane_avail.min(self.layout.scale(760)).max(180);
+                let pane_left = self.layout.st_sidebar_rect.right
+                    + self.layout.scale(24)
+                    + ((pane_avail - pane_w).max(0) / 2);
                 self.layout.st_main_pane_rect = RECT {
                     left: pane_left,
                     top: content.top + pad,
-                    right: pane_right.max(pane_left + 180),
+                    right: pane_left + pane_w,
                     bottom: content.bottom - pad,
                 };
             }
@@ -3459,6 +3738,17 @@ impl BrowserApp {
                 } else {
                     (false, false, false, false)
                 };
+            let effective_extra = if searching {
+                if !show_appearance && !show_startup && !show_engine && !show_download {
+                    self.settings_extra_category_match()
+                } else {
+                    None
+                }
+            } else if self.settings_selected_category >= 4 {
+                Some(self.settings_selected_category)
+            } else {
+                None
+            };
             let list_top = mp.top + hdr_h + self.layout.scale(34);
             let list_bottom = mp.bottom;
             let row_h = if narrow {
@@ -3467,9 +3757,9 @@ impl BrowserApp {
                 self.layout.scale(76)
             };
             let theme_row_h = if narrow {
-                self.layout.scale(128)
+                self.layout.scale(164)
             } else {
-                self.layout.scale(102)
+                self.layout.scale(142)
             };
             let sec_h = self.layout.scale(26);
             let row_gap = self.layout.scale(12);
@@ -3492,7 +3782,7 @@ impl BrowserApp {
             if show_download {
                 total_h += sec_h + row_h + row_gap;
             }
-            if !searching && self.settings_selected_category == 4 {
+            if effective_extra == Some(4) {
                 let perms_cnt = self
                     .webview_host
                     .permissions_handle()
@@ -3502,11 +3792,11 @@ impl BrowserApp {
                     .min(6) as i32;
                 total_h += self.layout.scale(230) + perms_cnt.max(1) * self.layout.scale(34);
             }
-            if !searching && self.settings_selected_category == 6 {
+            if effective_extra == Some(6) {
                 // 3 group headers + 18 compact shortcut rows
                 total_h += sec_h * 3 + self.layout.scale(26) * 18 + self.layout.scale(24);
             }
-            if !searching && self.settings_selected_category == 7 {
+            if effective_extra == Some(7) {
                 total_h += sec_h + row_h * 2 + row_gap * 2;
             }
             let view_h = (list_bottom - list_top).max(60);
@@ -3526,13 +3816,13 @@ impl BrowserApp {
                     right: mp.right,
                     bottom: cur_y + theme_row_h,
                 };
-                let swatch_gap = self.layout.scale(8);
+                let swatch_gap = self.layout.scale(12);
                 let swatch_w = if narrow {
-                    ((mp_w - swatch_gap - self.layout.scale(8)) / 2).max(96)
+                    ((mp_w - swatch_gap - self.layout.scale(8)) / 2).max(110)
                 } else {
-                    self.layout.scale(138).min(((mp_w * 46) / 200).max(96))
+                    self.layout.scale(168).min(((mp_w * 48) / 200).max(110))
                 };
-                let swatch_h = self.layout.scale(62);
+                let swatch_h = self.layout.scale(92);
                 let swatch_y = if narrow {
                     cur_y + theme_row_h - swatch_h - self.layout.scale(10)
                 } else {
@@ -3755,12 +4045,8 @@ impl BrowserApp {
                 self.layout.st_ask_download_toggle_btn_rect = RECT::default();
             }
 
-            let show_privacy = self.settings_selected_category == 4
-                || !self.settings_search_query.trim().is_empty();
-            let show_about = self.settings_selected_category == 5
-                || !self.settings_search_query.trim().is_empty();
             self.layout.st_priv_perm_revoke_rects.clear();
-            if show_privacy && self.settings_selected_category == 4 {
+            if effective_extra == Some(4) {
                 let b_h = self.layout.scale(30);
                 let b_y = list_top - scroll + self.layout.scale(34);
                 let chk_w = self.layout.scale(128).min((mp_w - 24) / 3);
@@ -3838,7 +4124,7 @@ impl BrowserApp {
                 self.layout.st_priv_blocker_btn_rect = RECT::default();
                 self.layout.st_priv_reset_perms_btn_rect = RECT::default();
             }
-            if show_about && self.settings_selected_category == 5 {
+            if effective_extra == Some(5) {
                 let b_h = self.layout.scale(32);
                 let y1 = list_top + self.layout.scale(48);
                 self.layout.st_about_default_browser_rect = RECT {
@@ -3900,7 +4186,7 @@ impl BrowserApp {
                 self.layout.st_about_open_update_rect = RECT::default();
             }
 
-            if !searching && self.settings_selected_category == 7 {
+            if effective_extra == Some(7) {
                 let ny = list_top - scroll + self.settings_content_slide_px() + sec_h;
                 let btn_w = self.layout.scale(196);
                 let btn_h = self.layout.scale(30);
@@ -3970,7 +4256,7 @@ impl BrowserApp {
             .min(content_w - self.layout.scale(40));
         let card_h = self
             .layout
-            .scale(220)
+            .scale(256)
             .min(content_h - self.layout.scale(24));
         let center_x = self.layout.content_rect.left + content_w / 2;
         let center_y = self.layout.content_rect.top + (content_h * 43) / 100;
@@ -3983,8 +4269,8 @@ impl BrowserApp {
         };
 
         let search_w = card_w.max(180);
-        let search_h = self.layout.scale(52);
-        let search_top = self.layout.nt_card_rect.top + self.layout.scale(92);
+        let search_h = self.layout.scale(50);
+        let search_top = self.layout.nt_card_rect.top + self.layout.scale(118);
         self.layout.nt_search_pill_rect = RECT {
             left: center_x - search_w / 2,
             top: search_top,
@@ -4022,36 +4308,58 @@ impl BrowserApp {
             let max_row_w = (self.layout.nt_search_pill_rect.right
                 - self.layout.nt_search_pill_rect.left)
                 .max(160);
-            let mut cur_x = self.layout.nt_search_pill_rect.left;
             let mut cur_y = self.layout.nt_search_pill_rect.bottom + self.layout.scale(18);
-            for _ in 0..sc_count {
-                if cur_x + pill_w > self.layout.nt_search_pill_rect.left + max_row_w
-                    && cur_x > self.layout.nt_search_pill_rect.left
-                {
-                    cur_x = self.layout.nt_search_pill_rect.left;
-                    cur_y += pill_h + self.layout.scale(8);
-                }
-                self.layout.nt_shortcut_rects.push(RECT {
-                    left: cur_x,
-                    top: cur_y,
-                    right: cur_x + pill_w,
-                    bottom: cur_y + pill_h,
-                });
-                cur_x += pill_w + gap_x;
+            let mut row_items: Vec<(bool, usize, i32)> = Vec::new();
+            for i in 0..sc_count {
+                row_items.push((false, i, pill_w));
             }
             if add_btn_w > 0 {
-                if cur_x + add_btn_w > self.layout.nt_search_pill_rect.left + max_row_w
-                    && cur_x > self.layout.nt_search_pill_rect.left
-                {
-                    cur_x = self.layout.nt_search_pill_rect.left;
-                    cur_y += pill_h + self.layout.scale(8);
-                }
-                self.layout.nt_shortcut_add_rect = RECT {
-                    left: cur_x,
-                    top: cur_y,
-                    right: cur_x + add_btn_w,
-                    bottom: cur_y + pill_h,
+                row_items.push((true, 0, add_btn_w));
+            }
+            let mut rows: Vec<Vec<(bool, usize, i32)>> = Vec::new();
+            let mut cur_row: Vec<(bool, usize, i32)> = Vec::new();
+            let mut cur_row_w = 0;
+            for (is_add, idx, item_w) in row_items {
+                let extra = if cur_row.is_empty() {
+                    item_w
+                } else {
+                    gap_x + item_w
                 };
+                if !cur_row.is_empty() && cur_row_w + extra > max_row_w {
+                    rows.push(std::mem::take(&mut cur_row));
+                    cur_row_w = 0;
+                }
+                cur_row_w += if cur_row.is_empty() {
+                    item_w
+                } else {
+                    gap_x + item_w
+                };
+                cur_row.push((is_add, idx, item_w));
+            }
+            if !cur_row.is_empty() {
+                rows.push(cur_row);
+            }
+            let center_x =
+                (self.layout.nt_search_pill_rect.left + self.layout.nt_search_pill_rect.right) / 2;
+            for row in rows {
+                let row_w: i32 = row.iter().map(|(_, _, w)| *w).sum::<i32>()
+                    + gap_x * (row.len().saturating_sub(1) as i32);
+                let mut cur_x = center_x - row_w / 2;
+                for (is_add, _idx, item_w) in row {
+                    let rc = RECT {
+                        left: cur_x,
+                        top: cur_y,
+                        right: cur_x + item_w,
+                        bottom: cur_y + pill_h,
+                    };
+                    if is_add {
+                        self.layout.nt_shortcut_add_rect = rc;
+                    } else {
+                        self.layout.nt_shortcut_rects.push(rc);
+                    }
+                    cur_x += item_w + gap_x;
+                }
+                cur_y += pill_h + self.layout.scale(8);
             }
         }
 
@@ -6705,6 +7013,26 @@ impl BrowserApp {
         unsafe {
             let new_brush = CreateSolidBrush(pal.bg_input);
             if !new_brush.is_invalid() {
+                if !self.backdrop_dc.is_invalid() {
+                    if !self.backdrop_old_bmp.is_invalid() {
+                        SelectObject(self.backdrop_dc, self.backdrop_old_bmp);
+                        self.backdrop_old_bmp = HGDIOBJ::default();
+                    }
+                    if !self.backdrop_bmp.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(self.backdrop_bmp.0));
+                        self.backdrop_bmp = HBITMAP::default();
+                    }
+                    let _ = DeleteDC(self.backdrop_dc);
+                    self.backdrop_dc = HDC::default();
+                }
+                if !self.addr_edit_brush.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.addr_edit_brush.0));
+                    self.addr_edit_brush = HBRUSH::default();
+                }
+                if !self.search_edit_brush.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.search_edit_brush.0));
+                    self.search_edit_brush = HBRUSH::default();
+                }
                 if !self.input_brush.is_invalid() {
                     let _ = DeleteObject(HGDIOBJ(self.input_brush.0));
                 }
@@ -6774,7 +7102,8 @@ impl BrowserApp {
     pub fn settings_filtered_visibility(&self) -> (bool, bool, bool, bool) {
         let q = self.settings_search_query.trim().to_ascii_lowercase();
         if q.is_empty() {
-            return (true, true, true, true);
+            let sel = self.settings_selected_category;
+            return (sel == 0, sel == 1, sel == 2, sel == 3);
         }
         let appearance_text = "appearance theme graphite midnight swatch color interface animations motion system on off";
         let startup_text =
@@ -6791,6 +7120,32 @@ impl BrowserApp {
         )
     }
 
+    pub fn settings_extra_category_match(&self) -> Option<usize> {
+        let q = self.settings_search_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
+        let extras = [
+            (
+                4usize,
+                "privacy site data history cookies cache tracker blocking permissions clear",
+            ),
+            (
+                5usize,
+                "about kitbrowser version check updates automatic default browser",
+            ),
+            (
+                6usize,
+                "keyboard shortcuts hotkeys navigation tabs full screen print",
+            ),
+            (7usize, "network vpn dns windows settings"),
+        ];
+        extras
+            .into_iter()
+            .find(|(_, text)| text.contains(&q))
+            .map(|(idx, _)| idx)
+    }
+
     pub fn scroll_settings_by(&mut self, delta: i32) {
         let next = (self.settings_scroll_offset + delta).clamp(0, self.layout.st_max_scroll);
         if next != self.settings_scroll_offset {
@@ -6803,7 +7158,7 @@ impl BrowserApp {
     }
 
     pub fn select_settings_category(&mut self, cat: usize) {
-        let target = cat.min(6);
+        let target = cat.min(7);
         let prev_cat = self.settings_selected_category;
         let prev_bar_y = self.animated_st_cat_indicator_pos(prev_cat);
         self.settings_selected_category = target;
@@ -9621,6 +9976,7 @@ impl BrowserApp {
             && live.tab_id == active_id
             && live.epoch == epoch
         {
+            self.tabs.active_tab_mut().begin_reload_nav_tracking();
             live.reload();
             self.tabs.active_tab_mut().clear_saved_media();
             self.pending_media_restore = None;
@@ -9784,12 +10140,18 @@ impl BrowserApp {
                         }
                     }
                 }
-                WebViewEvent::NavigationStarting { tab_id, epoch, uri } => {
+                WebViewEvent::NavigationStarting {
+                    tab_id,
+                    epoch,
+                    navigation_id,
+                    uri,
+                } => {
                     if tab_id != self.tabs.active_tab_id() || epoch != self.tabs.current_epoch() {
                         continue;
                     }
                     self.start_nav_stall_timeout(tab_id, epoch);
                     let tab = self.tabs.active_tab_mut();
+                    tab.note_navigation_starting(navigation_id);
                     tab.failed_url = None;
                     tab.pending_url = Some(uri.clone());
                     tab.address_draft = uri;
@@ -9894,12 +10256,20 @@ impl BrowserApp {
                 WebViewEvent::NavigationCompleted {
                     tab_id,
                     epoch,
+                    navigation_id,
                     is_success,
                     web_error_status,
                     uri,
                     title,
                 } => {
                     if tab_id != self.tabs.active_tab_id() || epoch != self.tabs.current_epoch() {
+                        continue;
+                    }
+                    if self.tabs.active_tab().should_ignore_navigation_completed(
+                        navigation_id,
+                        is_success,
+                        web_error_status,
+                    ) {
                         continue;
                     }
                     if self.pending_nav_timeout == Some((tab_id, epoch)) {
@@ -10825,6 +11195,26 @@ impl BrowserApp {
                     return HitTarget::MemoryRowSwitch(tab_id);
                 }
             }
+        }
+        if self.layout.left_rail_rect.right > self.layout.left_rail_rect.left {
+            if pt_in_rect(self.layout.left_rail_tabs_rect, pt) {
+                return HitTarget::LeftRailTabsButton;
+            }
+            if pt_in_rect(self.layout.left_rail_bookmarks_rect, pt) {
+                return HitTarget::LeftRailBookmarksButton;
+            }
+            if pt_in_rect(self.layout.left_rail_downloads_rect, pt) {
+                return HitTarget::LeftRailDownloadsButton;
+            }
+        }
+        if pt_in_rect(self.layout.caption_close_rect, pt) {
+            return HitTarget::CaptionClose;
+        }
+        if pt_in_rect(self.layout.caption_max_rect, pt) {
+            return HitTarget::CaptionMax;
+        }
+        if pt_in_rect(self.layout.caption_min_rect, pt) {
+            return HitTarget::CaptionMin;
         }
         if pt_in_rect(self.layout.workspace_btn_rect, pt) {
             return HitTarget::WorkspaceButton;
@@ -11793,103 +12183,11 @@ impl BrowserApp {
     }
 
     fn show_workspace_menu(&mut self) {
-        unsafe {
-            let Ok(hmenu) = windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() else {
-                return;
-            };
-            for (i, ws) in self.workspaces.iter().enumerate() {
-                let count = if i == self.active_workspace_idx {
-                    self.tabs.tabs().len()
-                } else {
-                    ws.tabs.len().max(1)
-                };
-                let label = pwstr_from_str(&format!("{} ({} tabs)", ws.name, count));
-                let mut flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
-                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED;
-                if i == self.active_workspace_idx {
-                    flags |= windows::Win32::UI::WindowsAndMessaging::MF_CHECKED;
-                }
-                let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                    hmenu,
-                    flags,
-                    1000 + i,
-                    PCWSTR(label.as_ptr()),
-                );
-            }
-            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                hmenu,
-                windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
-                0,
-                PCWSTR::null(),
-            );
-            let new_lbl = pwstr_from_str("New workspace...");
-            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                hmenu,
-                windows::Win32::UI::WindowsAndMessaging::MF_STRING
-                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
-                2001,
-                PCWSTR(new_lbl.as_ptr()),
-            );
-            let ren_lbl = pwstr_from_str("Rename current workspace...");
-            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                hmenu,
-                windows::Win32::UI::WindowsAndMessaging::MF_STRING
-                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
-                2002,
-                PCWSTR(ren_lbl.as_ptr()),
-            );
-            let del_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
-                | if self.workspaces.len() > 1 {
-                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
-                } else {
-                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
-                };
-            let del_lbl = pwstr_from_str("Delete current workspace");
-            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
-                hmenu,
-                del_flags,
-                2003,
-                PCWSTR(del_lbl.as_ptr()),
-            );
-
-            let mut pt = POINT {
-                x: self.layout.workspace_btn_rect.left,
-                y: self.layout.workspace_btn_rect.bottom + 2,
-            };
-            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd, &mut pt);
-            let cmd = windows::Win32::UI::WindowsAndMessaging::TrackPopupMenu(
-                hmenu,
-                windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD
-                    | windows::Win32::UI::WindowsAndMessaging::TPM_LEFTBUTTON,
-                pt.x,
-                pt.y,
-                Some(0),
-                self.hwnd,
-                None,
-            );
-            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(hmenu);
-            let id = cmd.0 as usize;
-            if (1000..2000).contains(&id) {
-                self.switch_workspace(id - 1000);
-            } else if id == 2001 {
-                let default_name = format!("Workspace {}", self.next_workspace_id);
-                if let Some(name) = prompt_group_name_dialog(self.hwnd, &default_name) {
-                    self.create_workspace(name);
-                }
-            } else if id == 2002 {
-                let cur = self
-                    .workspaces
-                    .get(self.active_workspace_idx)
-                    .map(|w| w.name.clone())
-                    .unwrap_or_default();
-                if let Some(name) = prompt_group_name_dialog(self.hwnd, &cur) {
-                    self.rename_active_workspace(name);
-                }
-            } else if id == 2003 {
-                let cur_idx = self.active_workspace_idx;
-                self.delete_workspace(cur_idx);
-            }
+        if self.workspace_menu_open {
+            self.close_workspace_menu(true);
+            return;
         }
+        self.open_workspace_menu();
     }
 
     pub fn toggle_keep_tab_awake(&mut self, tab_id: TabId) {
@@ -11965,6 +12263,51 @@ impl BrowserApp {
                 self.close_browser_menu();
             }
             match released_on {
+                HitTarget::LeftRailTabsButton => {
+                    if self.memory_panel_open {
+                        self.close_memory_panel();
+                    } else {
+                        self.open_memory_panel();
+                    }
+                }
+                HitTarget::LeftRailBookmarksButton => {
+                    self.toggle_bookmarks_panel();
+                }
+                HitTarget::LeftRailDownloadsButton => {
+                    if self.downloads_panel_open {
+                        self.downloads_panel_open = false;
+                        self.recompute_layout();
+                        self.sync_library_panel_popup();
+                    } else {
+                        self.open_downloads_panel();
+                    }
+                }
+                HitTarget::CaptionMin => unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        self.hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+                    );
+                },
+                HitTarget::CaptionMax => unsafe {
+                    let zoomed =
+                        windows::Win32::UI::WindowsAndMessaging::IsZoomed(self.hwnd).as_bool();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        self.hwnd,
+                        if zoomed {
+                            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE
+                        } else {
+                            windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE
+                        },
+                    );
+                },
+                HitTarget::CaptionClose => unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(self.hwnd),
+                        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                },
                 HitTarget::WorkspaceButton => {
                     self.show_workspace_menu();
                 }
@@ -12364,6 +12707,10 @@ impl BrowserApp {
             | HitTarget::DownloadsLifecycleKeepButton
             | HitTarget::DownloadsLifecycleCancelAndProceedButton
             | HitTarget::DownloadRowCancel(_)
+            | HitTarget::LeftRailTabsButton
+            | HitTarget::LeftRailBookmarksButton
+            | HitTarget::LeftRailDownloadsButton
+            | HitTarget::MemoryPanelCloseButton
             | HitTarget::DownloadRowPauseResume(_)
             | HitTarget::SettingsPanelRestoreDefaultsButton
             | HitTarget::SettingsCategory(_)
@@ -17244,6 +17591,12 @@ impl BrowserApp {
             }
             self.browser_menu_hwnd = HWND::default();
         }
+        if !self.workspace_menu_hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.workspace_menu_hwnd);
+            }
+            self.workspace_menu_hwnd = HWND::default();
+        }
         if !self.library_panel_hwnd.is_invalid() {
             unsafe {
                 let _ = DestroyWindow(self.library_panel_hwnd);
@@ -17272,6 +17625,33 @@ impl BrowserApp {
                 }
                 let _ = DeleteDC(self.backbuf_dc);
                 self.backbuf_dc = HDC::default();
+            }
+            if !self.backdrop_dc.is_invalid() {
+                if !self.backdrop_old_bmp.is_invalid() {
+                    SelectObject(self.backdrop_dc, self.backdrop_old_bmp);
+                    self.backdrop_old_bmp = HGDIOBJ::default();
+                }
+                if !self.backdrop_bmp.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.backdrop_bmp.0));
+                    self.backdrop_bmp = HBITMAP::default();
+                }
+                let _ = DeleteDC(self.backdrop_dc);
+                self.backdrop_dc = HDC::default();
+            }
+            if !self.addr_edit_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.addr_edit_brush.0));
+                self.addr_edit_brush = HBRUSH::default();
+                self.addr_edit_key = (0, 0, 0, 0);
+            }
+            if !self.search_edit_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.search_edit_brush.0));
+                self.search_edit_brush = HBRUSH::default();
+                self.search_edit_key = (0, 0, 0, 0);
+            }
+            if !self.st_search_edit_brush.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(self.st_search_edit_brush.0));
+                self.st_search_edit_brush = HBRUSH::default();
+                self.st_search_edit_key = (0, 0, 0, 0);
             }
             if !self.input_brush.is_invalid() {
                 let _ = DeleteObject(HGDIOBJ(self.input_brush.0));
@@ -17315,13 +17695,67 @@ impl BrowserApp {
         }
         let mem_dc = self.backbuf_dc;
         let mem_bmp = self.backbuf_bmp;
+        let cur_theme = self.settings.effective().theme;
 
         unsafe {
             SetBkMode(mem_dc, TRANSPARENT);
+            if self.backdrop_dc.is_invalid() {
+                self.backdrop_dc = CreateCompatibleDC(Some(hdc));
+            }
+            if self.backdrop_bmp.is_invalid()
+                || self.backdrop_w != width
+                || self.backdrop_h != height
+                || self.backdrop_theme != cur_theme
+            {
+                if !self.backdrop_old_bmp.is_invalid() {
+                    SelectObject(self.backdrop_dc, self.backdrop_old_bmp);
+                    self.backdrop_old_bmp = HGDIOBJ::default();
+                }
+                if !self.backdrop_bmp.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(self.backdrop_bmp.0));
+                }
+                self.backdrop_bmp = CreateCompatibleBitmap(hdc, width, height);
+                self.backdrop_old_bmp =
+                    SelectObject(self.backdrop_dc, HGDIOBJ(self.backdrop_bmp.0));
+                self.backdrop_w = width;
+                self.backdrop_h = height;
+                self.backdrop_theme = cur_theme;
+                let full_rc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                };
+                if !gdip::paint_atmospheric_backdrop(self.backdrop_dc, full_rc, cur_theme) {
+                    fill_solid_rect(self.backdrop_dc, full_rc, self.palette().bg_canvas);
+                }
+            }
+            let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                mem_dc,
+                0,
+                0,
+                width,
+                height,
+                Some(self.backdrop_dc),
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::SRCCOPY,
+            );
         }
 
         self.paint_tab_strip(mem_dc);
         self.paint_nav_bar(mem_dc);
+        sync_edit_pattern_brush(
+            mem_dc,
+            self.address_edit,
+            self.layout.address_edit_rect,
+            &mut self.addr_edit_bg_color,
+            &mut self.addr_edit_brush,
+            &mut self.addr_edit_key,
+        );
+        if self.layout.left_rail_rect.right > self.layout.left_rail_rect.left {
+            self.paint_left_rail(mem_dc);
+        }
         if !self.is_fullscreen && self.settings.effective().show_bookmarks_bar {
             self.paint_bookmarks_bar(mem_dc);
         }
@@ -17346,6 +17780,25 @@ impl BrowserApp {
 
         if !webview_covering {
             self.paint_content_canvas(mem_dc);
+            if self.tabs.active_tab().is_blank_screen() {
+                sync_edit_pattern_brush(
+                    mem_dc,
+                    self.search_edit,
+                    self.layout.nt_search_edit_rect,
+                    &mut self.search_edit_bg_color,
+                    &mut self.search_edit_brush,
+                    &mut self.search_edit_key,
+                );
+            } else if self.tabs.active_tab().is_settings_tab() {
+                sync_edit_pattern_brush(
+                    mem_dc,
+                    self.settings_search_edit,
+                    self.layout.st_search_edit_rect,
+                    &mut self.st_search_edit_bg_color,
+                    &mut self.st_search_edit_brush,
+                    &mut self.st_search_edit_key,
+                );
+            }
         }
         self.ui_anim.frame_now = None;
 
@@ -17564,7 +18017,9 @@ impl BrowserApp {
 
     fn paint_tab_strip(&self, hdc: HDC) {
         let pal = self.palette();
-        fill_solid_rect(hdc, self.layout.tab_strip_rect, pal.bg_tab_strip);
+        if !gdip::fill_rect_alpha(hdc, self.layout.tab_strip_rect, pal.bg_tab_strip, 136) {
+            fill_solid_rect(hdc, self.layout.tab_strip_rect, pal.bg_tab_strip);
+        }
 
         // Subtle hairline separating tab strip from navigation bar
         let strip_sep = RECT {
@@ -17573,7 +18028,14 @@ impl BrowserApp {
             right: self.layout.tab_strip_rect.right,
             bottom: self.layout.tab_strip_rect.bottom,
         };
-        fill_solid_rect(hdc, strip_sep, pal.border_subtle);
+        if !gdip::fill_rect_alpha(hdc, strip_sep, pal.border_subtle, 90) {
+            fill_solid_rect(hdc, strip_sep, pal.border_subtle);
+        }
+
+        // Top-left KitBrowser K monogram in tab strip
+        if self.layout.tab_logo_rect.right > self.layout.tab_logo_rect.left {
+            draw_kitbw_mark(hdc, self.layout.tab_logo_rect, pal);
+        }
 
         // Workspace switcher pill on the left of the tab strip
         let ws_rc = self.layout.workspace_btn_rect;
@@ -17740,28 +18202,35 @@ impl BrowserApp {
                 HitTarget::Tab(id) if id == vis.tab_id
             );
 
-            let bg_col = if is_active {
+            let (bg_col, fill_alpha, border_col, border_alpha) = if is_active {
                 let emp = self.tab_active_anim_factor(vis.tab_id);
-                lerp_color(pal.bg_tab_strip, pal.bg_tab_active, 0.35 + 0.65 * emp)
+                (
+                    pal.bg_tab_active,
+                    (112.0 + 58.0 * emp) as u8,
+                    pal.accent,
+                    if is_kb_focused { 220 } else { 110 },
+                )
             } else if is_pressed {
-                pal.bg_btn_pressed
+                (pal.bg_btn_pressed, 165, pal.border_active, 120)
             } else if is_hovered {
-                pal.bg_tab_hover
+                (pal.bg_tab_hover, 108, pal.border_subtle, 85)
             } else {
-                pal.bg_tab_strip
+                (pal.bg_tab_idle, 44, pal.border_subtle, 38)
             };
 
-            let border_col = if is_kb_focused {
-                pal.accent
-            } else if is_active {
-                pal.bg_tab_active
-            } else if is_hovered {
-                pal.bg_tab_hover
-            } else {
-                pal.bg_tab_strip
-            };
-
-            draw_round_box(hdc, t_rect, radius, bg_col, border_col);
+            draw_round_box_alpha(
+                hdc,
+                t_rect,
+                radius,
+                bg_col,
+                fill_alpha,
+                if is_kb_focused {
+                    pal.accent
+                } else {
+                    border_col
+                },
+                if is_kb_focused { 220 } else { border_alpha },
+            );
 
             if let Some(gid) = tab.group_id
                 && let Some(group) = self.tabs.group_by_id(gid)
@@ -17774,17 +18243,6 @@ impl BrowserApp {
                     bottom: t_rect.top + self.layout.scale(3).max(2),
                 };
                 fill_solid_rect(hdc, bar_rc, g_col);
-            }
-
-            if is_active {
-                // Square off the bottom edge so active tab merges cleanly into the navigation bar
-                let bottom_join = RECT {
-                    left: t_rect.left + 1,
-                    top: t_rect.bottom - radius,
-                    right: t_rect.right - 1,
-                    bottom: t_rect.bottom,
-                };
-                fill_solid_rect(hdc, bottom_join, pal.bg_tab_active);
             }
 
             if is_kb_focused && !is_active {
@@ -18060,11 +18518,121 @@ impl BrowserApp {
             },
             self.icon_stroke_w(),
         );
+
+        // Unified window caption buttons (Minimize, Maximize/Restore, Close)
+        if !self.is_fullscreen
+            && self.layout.caption_close_rect.right > self.layout.caption_close_rect.left
+        {
+            let sw = self.icon_stroke_w().max(1) as f32;
+            let glyph_half = self.layout.scale(5) as f32;
+            // Minimize
+            let min_rc = self.layout.caption_min_rect;
+            let min_hov = self.hover_target == HitTarget::CaptionMin;
+            let min_prs = self.pressed_target == HitTarget::CaptionMin;
+            if min_hov || min_prs {
+                let _ = gdip::fill_rect_alpha(
+                    hdc,
+                    min_rc,
+                    if min_prs {
+                        pal.bg_btn_pressed
+                    } else {
+                        pal.bg_btn_hover
+                    },
+                    140,
+                );
+            }
+            let cx = ((min_rc.left + min_rc.right) as f32) * 0.5;
+            let cy = ((min_rc.top + min_rc.bottom) as f32) * 0.5;
+            let _ = gdip::draw_line(
+                hdc,
+                cx - glyph_half,
+                cy,
+                cx + glyph_half,
+                cy,
+                if min_hov {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                },
+                sw,
+            );
+
+            // Maximize / Restore
+            let max_rc = self.layout.caption_max_rect;
+            let max_hov = self.hover_target == HitTarget::CaptionMax;
+            let max_prs = self.pressed_target == HitTarget::CaptionMax;
+            if max_hov || max_prs {
+                let _ = gdip::fill_rect_alpha(
+                    hdc,
+                    max_rc,
+                    if max_prs {
+                        pal.bg_btn_pressed
+                    } else {
+                        pal.bg_btn_hover
+                    },
+                    140,
+                );
+            }
+            let mcx = ((max_rc.left + max_rc.right) as f32) * 0.5;
+            let mcy = ((max_rc.top + max_rc.bottom) as f32) * 0.5;
+            let max_col = if max_hov {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            let sq_rc = RECT {
+                left: (mcx - glyph_half).round() as i32,
+                top: (mcy - glyph_half).round() as i32,
+                right: (mcx + glyph_half).round() as i32 + 1,
+                bottom: (mcy + glyph_half).round() as i32 + 1,
+            };
+            draw_round_box_alpha(hdc, sq_rc, 2, pal.bg_tab_strip, 0, max_col, 240);
+
+            // Close
+            let cls_rc = self.layout.caption_close_rect;
+            let cls_hov = self.hover_target == HitTarget::CaptionClose;
+            let cls_prs = self.pressed_target == HitTarget::CaptionClose;
+            if cls_hov || cls_prs {
+                let _ = gdip::fill_rect_alpha(
+                    hdc,
+                    cls_rc,
+                    rgb(0xC4, 0x2B, 0x1C),
+                    if cls_prs { 230 } else { 195 },
+                );
+            }
+            let ccx = ((cls_rc.left + cls_rc.right) as f32) * 0.5;
+            let ccy = ((cls_rc.top + cls_rc.bottom) as f32) * 0.5;
+            let cls_col = if cls_hov || cls_prs {
+                rgb(0xFF, 0xFF, 0xFF)
+            } else {
+                pal.text_secondary
+            };
+            let _ = gdip::draw_line(
+                hdc,
+                ccx - glyph_half,
+                ccy - glyph_half,
+                ccx + glyph_half,
+                ccy + glyph_half,
+                cls_col,
+                sw,
+            );
+            let _ = gdip::draw_line(
+                hdc,
+                ccx + glyph_half,
+                ccy - glyph_half,
+                ccx - glyph_half,
+                ccy + glyph_half,
+                cls_col,
+                sw,
+            );
+        }
     }
 
     fn paint_nav_bar(&self, hdc: HDC) {
         let pal = self.palette();
-        fill_solid_rect(hdc, self.layout.nav_bar_rect, pal.bg_nav_bar);
+        if !gdip::fill_rect_alpha(hdc, self.layout.nav_bar_rect, pal.bg_nav_bar, 152) {
+            fill_solid_rect(hdc, self.layout.nav_bar_rect, pal.bg_nav_bar);
+        }
 
         // Subtle separator line at bottom of nav bar
         let sep = RECT {
@@ -18073,7 +18641,9 @@ impl BrowserApp {
             right: self.layout.nav_bar_rect.right,
             bottom: self.layout.nav_bar_rect.bottom,
         };
-        fill_solid_rect(hdc, sep, pal.border_subtle);
+        if !gdip::fill_rect_alpha(hdc, sep, pal.border_subtle, 90) {
+            fill_solid_rect(hdc, sep, pal.border_subtle);
+        }
 
         let icon_stroke = self.icon_stroke_w();
         self.paint_vector_nav_button_anim(
@@ -18111,12 +18681,14 @@ impl BrowserApp {
             pal.border_subtle
         };
         let pill_h = self.layout.address_pill_rect.bottom - self.layout.address_pill_rect.top;
-        draw_round_box(
+        draw_round_box_alpha(
             hdc,
             self.layout.address_pill_rect,
             pill_h / 2,
             pal.bg_input,
+            162,
             pill_border,
+            if self.address_focused { 255 } else { 125 },
         );
 
         // Clickable leading site-state / search vector icon inside left edge of pill address bar
@@ -19853,11 +20425,60 @@ impl BrowserApp {
     fn paint_settings_tab(&self, hdc: HDC) {
         let pal = self.palette();
         let content = self.layout.content_rect;
-        fill_solid_rect(hdc, content, pal.bg_canvas);
-
         let eff = self.settings.effective();
         let narrow = (content.right - content.left) < self.layout.scale(640);
         let icon_stroke = self.icon_stroke_w();
+
+        // Smoked graphite sidebar with subtle lavender lighting + matte content area
+        if narrow {
+            let top_strip_rc = RECT {
+                left: content.left,
+                top: content.top,
+                right: content.right,
+                bottom: self.layout.st_sidebar_rect.bottom + self.layout.scale(6),
+            };
+            if !gdip::fill_rect_alpha(hdc, top_strip_rc, pal.bg_tab_strip, 128) {
+                fill_solid_rect(hdc, top_strip_rc, pal.bg_tab_strip);
+            }
+            let sep = RECT {
+                left: top_strip_rc.left,
+                top: top_strip_rc.bottom - 1,
+                right: top_strip_rc.right,
+                bottom: top_strip_rc.bottom,
+            };
+            let _ = gdip::fill_rect_alpha(hdc, sep, pal.border_subtle, 90);
+            let matte_rc = RECT {
+                left: content.left,
+                top: top_strip_rc.bottom,
+                right: content.right,
+                bottom: content.bottom,
+            };
+            fill_solid_rect(hdc, matte_rc, pal.bg_canvas);
+        } else {
+            let sidebar_bg_rc = RECT {
+                left: content.left,
+                top: content.top,
+                right: self.layout.st_sidebar_rect.right + self.layout.scale(10),
+                bottom: content.bottom,
+            };
+            if !gdip::fill_rect_alpha(hdc, sidebar_bg_rc, pal.bg_tab_strip, 128) {
+                fill_solid_rect(hdc, sidebar_bg_rc, pal.bg_tab_strip);
+            }
+            let sep = RECT {
+                left: sidebar_bg_rc.right - 1,
+                top: sidebar_bg_rc.top,
+                right: sidebar_bg_rc.right,
+                bottom: sidebar_bg_rc.bottom,
+            };
+            let _ = gdip::fill_rect_alpha(hdc, sep, pal.border_subtle, 90);
+            let matte_rc = RECT {
+                left: sidebar_bg_rc.right,
+                top: content.top,
+                right: content.right,
+                bottom: content.bottom,
+            };
+            fill_solid_rect(hdc, matte_rc, pal.bg_canvas);
+        }
 
         // Sidebar heading ("Settings") when wide
         if !narrow {
@@ -19904,7 +20525,7 @@ impl BrowserApp {
                 let c_border = if pressed { pal.accent } else { c_bg };
                 draw_round_box(hdc, cat_rc, self.layout.scale(8), c_bg, c_border);
             }
-            let icon_sz = self.layout.scale(15);
+            let icon_sz = self.layout.scale(16);
             let icon_y = cat_rc.top + ((cat_rc.bottom - cat_rc.top) - icon_sz) / 2;
             let cat_icon_rc = RECT {
                 left: cat_rc.left + self.layout.scale(10),
@@ -19929,7 +20550,11 @@ impl BrowserApp {
                         self.icon_stroke_w(),
                     ),
                     2 => draw_icon_search(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
-                    _ => draw_icon_download(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    3 => draw_icon_download(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    4 => draw_icon_shield(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    5 => draw_icon_info(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    6 => draw_icon_keyboard(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    _ => draw_icon_globe(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
                 }
             }
             let mut tr = RECT {
@@ -20004,12 +20629,18 @@ impl BrowserApp {
         } else {
             pal.border_subtle
         };
-        draw_round_box(
+        draw_round_box_alpha(
             hdc,
             self.layout.st_search_pill_rect,
             self.layout.scale(9),
             pal.bg_input,
+            162,
             s_border,
+            if self.settings_search_focused {
+                255
+            } else {
+                125
+            },
         );
         let s_icon_rc = RECT {
             left: self.layout.st_search_pill_rect.left + self.layout.scale(8),
@@ -20137,7 +20768,24 @@ impl BrowserApp {
             } else {
                 (false, false, false, false)
             };
-        if searching && !show_appearance && !show_startup && !show_engine && !show_download {
+        let effective_extra = if searching {
+            if !show_appearance && !show_startup && !show_engine && !show_download {
+                self.settings_extra_category_match()
+            } else {
+                None
+            }
+        } else if self.settings_selected_category >= 4 {
+            Some(self.settings_selected_category)
+        } else {
+            None
+        };
+        if searching
+            && !show_appearance
+            && !show_startup
+            && !show_engine
+            && !show_download
+            && effective_extra.is_none()
+        {
             let mut empty_rc = RECT {
                 left: mp.left,
                 top: status_top + self.layout.scale(44),
@@ -20218,21 +20866,33 @@ impl BrowserApp {
         };
 
         let draw_row_chrome = |row_rc: RECT, focused: bool, hovered: bool| {
-            let card_bg = if focused {
-                pal.bg_card
-            } else if hovered {
-                lerp_color(pal.bg_card, pal.bg_btn_hover, 0.35)
-            } else {
-                pal.bg_card
+            if focused || hovered {
+                let row_bg = if focused {
+                    pal.bg_card
+                } else {
+                    lerp_color(pal.bg_canvas, pal.bg_btn_hover, 0.28)
+                };
+                draw_round_box_alpha(
+                    hdc,
+                    row_rc,
+                    self.layout.scale(8),
+                    row_bg,
+                    180,
+                    if focused {
+                        pal.accent
+                    } else {
+                        pal.border_subtle
+                    },
+                    if focused { 200 } else { 70 },
+                );
+            }
+            let div_rc = RECT {
+                left: row_rc.left + self.layout.scale(4),
+                top: row_rc.bottom - 1,
+                right: row_rc.right - self.layout.scale(4),
+                bottom: row_rc.bottom,
             };
-            let card_border = if focused {
-                pal.accent
-            } else if hovered {
-                pal.border_active
-            } else {
-                pal.border_subtle
-            };
-            draw_round_box(hdc, row_rc, self.layout.scale(10), card_bg, card_border);
+            let _ = gdip::fill_rect_alpha(hdc, div_rc, pal.border_subtle, 85);
             if focused {
                 let focus_bar = RECT {
                     left: row_rc.left + 1,
@@ -20879,7 +21539,7 @@ impl BrowserApp {
             );
         }
 
-        if self.settings_selected_category == 4 {
+        if effective_extra == Some(4) {
             let mp = self.layout.st_main_pane_rect;
             let mut sec_rc = RECT {
                 left: mp.left,
@@ -21143,7 +21803,7 @@ impl BrowserApp {
             }
         }
 
-        if self.settings_selected_category == 5 {
+        if effective_extra == Some(5) {
             let mp = self.layout.st_main_pane_rect;
             let mut ver_rc = RECT {
                 left: mp.left + 12,
@@ -21371,7 +22031,7 @@ impl BrowserApp {
             }
         }
 
-        if self.settings_selected_category == 6 && self.settings_search_query.trim().is_empty() {
+        if effective_extra == Some(6) {
             let mp = self.layout.st_main_pane_rect;
             let list_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(48);
             let list_bottom = (mp.bottom - self.layout.scale(10)).max(list_top + 40);
@@ -21493,7 +22153,7 @@ impl BrowserApp {
                 let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_dc);
             }
         }
-        if self.settings_selected_category == 7 && self.settings_search_query.trim().is_empty() {
+        if effective_extra == Some(7) {
             let list_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(48);
             let scroll = self
                 .settings_scroll_offset
@@ -21829,9 +22489,82 @@ impl BrowserApp {
         draw_icon(hdc, rect, col);
     }
 
+    fn paint_left_rail(&self, hdc: HDC) {
+        let pal = self.palette();
+        let rc = self.layout.left_rail_rect;
+        if !gdip::fill_rect_alpha(hdc, rc, pal.bg_nav_bar, 152) {
+            fill_solid_rect(hdc, rc, pal.bg_nav_bar);
+        }
+        let sep = RECT {
+            left: rc.right - 1,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        if !gdip::fill_rect_alpha(hdc, sep, pal.border_subtle, 90) {
+            fill_solid_rect(hdc, sep, pal.border_subtle);
+        }
+        let sw = self.icon_stroke_w();
+        let btns = [
+            (
+                self.layout.left_rail_tabs_rect,
+                HitTarget::LeftRailTabsButton,
+                self.memory_panel_open,
+                0,
+            ),
+            (
+                self.layout.left_rail_bookmarks_rect,
+                HitTarget::LeftRailBookmarksButton,
+                self.bookmarks_panel_open,
+                1,
+            ),
+            (
+                self.layout.left_rail_downloads_rect,
+                HitTarget::LeftRailDownloadsButton,
+                self.downloads_panel_open,
+                2,
+            ),
+        ];
+        for (brc, ht, active, kind) in btns {
+            let hov = self.hover_target == ht;
+            let prs = self.pressed_target == ht;
+            if active || hov || prs {
+                let (bg, bg_alpha) = if prs {
+                    (pal.bg_btn_pressed, 175)
+                } else if active {
+                    (pal.accent_subtle, 145)
+                } else {
+                    (pal.bg_btn_hover, 120)
+                };
+                let (br, br_alpha) = if active {
+                    (pal.accent, 220)
+                } else {
+                    (pal.border_subtle, 95)
+                };
+                draw_round_box_alpha(hdc, brc, self.layout.scale(8), bg, bg_alpha, br, br_alpha);
+            }
+            let col = if active || hov {
+                pal.accent
+            } else {
+                pal.text_secondary
+            };
+            let icon_sz = self.layout.scale(17);
+            let icon_rc = RECT {
+                left: brc.left + ((brc.right - brc.left) - icon_sz) / 2,
+                top: brc.top + ((brc.bottom - brc.top) - icon_sz) / 2,
+                right: brc.left + ((brc.right - brc.left) + icon_sz) / 2,
+                bottom: brc.top + ((brc.bottom - brc.top) + icon_sz) / 2,
+            };
+            match kind {
+                0 => draw_icon_tabs_rail(hdc, icon_rc, col, sw),
+                1 => draw_icon_bookmark_ribbon(hdc, icon_rc, col, sw),
+                _ => draw_icon_download(hdc, icon_rc, col, sw),
+            }
+        }
+    }
+
     fn paint_content_canvas(&self, hdc: HDC) {
         let pal = self.palette();
-        fill_solid_rect(hdc, self.layout.content_rect, pal.bg_canvas);
 
         let active = self.tabs.active_tab();
         if active.is_settings_tab() {
@@ -21865,27 +22598,24 @@ impl BrowserApp {
             self.paint_session_restore_banner(hdc, offer.tabs.len());
         }
 
-        // Unified horizontal KitBW lockup (two-piece K monogram + wordmark) above pill search field
+        // Centered KitBrowser K monogram stacked above KitBrowser wordmark above glass search field
         let center_x = (self.layout.nt_card_rect.left + self.layout.nt_card_rect.right) / 2;
-        let mark_sz = self.layout.scale(40);
-        let word_w = self.layout.scale(186);
-        let gap = self.layout.scale(12);
-        let lockup_w = mark_sz + gap + word_w;
-        let lockup_left = center_x - lockup_w / 2;
-        let lockup_cy = self.layout.nt_search_pill_rect.top - self.layout.scale(46);
+        let mark_sz = self.layout.scale(48);
+        let mark_top = (self.layout.nt_search_pill_rect.top - self.layout.scale(108))
+            .max(self.layout.content_rect.top + self.layout.scale(16));
         let mark_rc = RECT {
-            left: lockup_left,
-            top: lockup_cy - mark_sz / 2,
-            right: lockup_left + mark_sz,
-            bottom: lockup_cy + mark_sz / 2,
+            left: center_x - mark_sz / 2,
+            top: mark_top,
+            right: center_x + mark_sz / 2,
+            bottom: mark_top + mark_sz,
         };
         draw_kitbw_mark(hdc, mark_rc, pal);
 
         let mut hero_rc = RECT {
-            left: mark_rc.right + gap,
-            top: lockup_cy - self.layout.scale(26),
-            right: mark_rc.right + gap + word_w + self.layout.scale(12),
-            bottom: lockup_cy + self.layout.scale(26),
+            left: self.layout.content_rect.left + self.layout.scale(24),
+            top: mark_rc.bottom + self.layout.scale(8),
+            right: self.layout.content_rect.right - self.layout.scale(24),
+            bottom: mark_rc.bottom + self.layout.scale(48),
         };
         draw_text_line(
             hdc,
@@ -21893,7 +22623,7 @@ impl BrowserApp {
             &mut hero_rc,
             self.fonts.hero_font,
             pal.text_primary,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
         // Centered prominent full-pill search field around native EDIT control
@@ -21905,12 +22635,14 @@ impl BrowserApp {
         } else {
             pal.border_subtle
         };
-        draw_round_box(
+        draw_round_box_alpha(
             hdc,
             self.layout.nt_search_pill_rect,
             s_pill_h / 2,
             pal.bg_input,
+            150,
             s_border,
+            if self.search_focused { 255 } else { 125 },
         );
 
         let icon_rc = RECT {
@@ -21936,12 +22668,14 @@ impl BrowserApp {
                 continue;
             };
             let hov = self.hover_target == HitTarget::NewTabShortcutItem(idx);
-            draw_round_box(
+            draw_round_box_alpha(
                 hdc,
                 *sc_rc,
                 self.layout.scale(10),
                 if hov { pal.bg_btn_hover } else { pal.bg_card },
+                if hov { 185 } else { 150 },
                 if hov { pal.accent } else { pal.border_subtle },
+                if hov { 230 } else { 95 },
             );
             let mut tr = RECT {
                 left: sc_rc.left + self.layout.scale(10),
@@ -21960,7 +22694,7 @@ impl BrowserApp {
         }
         if self.layout.nt_shortcut_add_rect.right > self.layout.nt_shortcut_add_rect.left {
             let hov = self.hover_target == HitTarget::NewTabShortcutAdd;
-            draw_round_box(
+            draw_round_box_alpha(
                 hdc,
                 self.layout.nt_shortcut_add_rect,
                 self.layout.scale(10),
@@ -21969,7 +22703,9 @@ impl BrowserApp {
                 } else {
                     pal.bg_tab_idle
                 },
+                if hov { 175 } else { 125 },
                 pal.border_subtle,
+                95,
             );
             let mut tr = self.layout.nt_shortcut_add_rect;
             draw_text_line(
@@ -22183,7 +22919,7 @@ impl BrowserApp {
             &mut title_rc,
             self.fonts.ui_bold_font,
             pal.text_primary,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            DT_CENTER | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
         let url_str = tab.display_url();
@@ -22311,6 +23047,75 @@ impl BrowserApp {
     }
 }
 
+fn sync_edit_pattern_brush(
+    mem_dc: HDC,
+    edit_hwnd: HWND,
+    rc: RECT,
+    cached_col: &mut COLORREF,
+    cached_brush: &mut HBRUSH,
+    cached_key: &mut (i32, i32, u32, u32),
+) {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    if w <= 1 || h <= 1 || edit_hwnd.is_invalid() {
+        return;
+    }
+    unsafe {
+        let px_left =
+            windows::Win32::Graphics::Gdi::GetPixel(mem_dc, rc.left, (rc.top + rc.bottom) / 2);
+        let px_right =
+            windows::Win32::Graphics::Gdi::GetPixel(mem_dc, rc.right - 1, (rc.top + rc.bottom) / 2);
+        let px_mid = windows::Win32::Graphics::Gdi::GetPixel(
+            mem_dc,
+            (rc.left + rc.right) / 2,
+            (rc.top + rc.bottom) / 2,
+        );
+        if px_mid.0 == 0xFFFF_FFFF {
+            return;
+        }
+        let new_key = (w, h, px_left.0, px_right.0);
+        if !cached_brush.is_invalid() && *cached_key == new_key && *cached_col == px_mid {
+            return;
+        }
+        let tmp_dc = CreateCompatibleDC(Some(mem_dc));
+        if tmp_dc.is_invalid() {
+            return;
+        }
+        let bmp = CreateCompatibleBitmap(mem_dc, w, h);
+        if bmp.is_invalid() {
+            let _ = DeleteDC(tmp_dc);
+            return;
+        }
+        let old = SelectObject(tmp_dc, HGDIOBJ(bmp.0));
+        let _ = windows::Win32::Graphics::Gdi::BitBlt(
+            tmp_dc,
+            0,
+            0,
+            w,
+            h,
+            Some(mem_dc),
+            rc.left,
+            rc.top,
+            windows::Win32::Graphics::Gdi::SRCCOPY,
+        );
+        SelectObject(tmp_dc, old);
+        let _ = DeleteDC(tmp_dc);
+
+        let pat = windows::Win32::Graphics::Gdi::CreatePatternBrush(bmp);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        if pat.is_invalid() {
+            return;
+        }
+        if !cached_brush.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(cached_brush.0));
+        }
+        *cached_brush = pat;
+        *cached_col = px_mid;
+        *cached_key = new_key;
+        let _ = InvalidateRect(Some(edit_hwnd), None, true);
+    }
+}
+
 fn format_web_error_message(web_error_status: i32, attempted_url: Option<&str>) -> String {
     let target = attempted_url.unwrap_or("this page");
     let reason = match web_error_status {
@@ -22395,12 +23200,35 @@ unsafe extern "system" fn edit_subclass_proc(
                 if !hdc.is_invalid() {
                     let mut rc = RECT::default();
                     let _ = GetClientRect(hwnd, &mut rc);
-                    let bg_col = if !app_ptr.is_null() {
-                        (*app_ptr).palette().bg_input
+                    let matched_brush = if !app_ptr.is_null() {
+                        let app = &*app_ptr;
+                        if data.control_id == ID_EDIT_ADDRESS && !app.addr_edit_brush.is_invalid() {
+                            Some(app.addr_edit_brush)
+                        } else if data.control_id == ID_EDIT_NEWTAB_SEARCH
+                            && !app.search_edit_brush.is_invalid()
+                        {
+                            Some(app.search_edit_brush)
+                        } else if data.control_id == ID_EDIT_SETTINGS_SEARCH
+                            && !app.st_search_edit_brush.is_invalid()
+                        {
+                            Some(app.st_search_edit_brush)
+                        } else {
+                            None
+                        }
                     } else {
-                        COL_BG_INPUT
+                        None
                     };
-                    fill_solid_rect(hdc, rc, bg_col);
+                    if let Some(br) = matched_brush {
+                        let _ = windows::Win32::Graphics::Gdi::SetBrushOrgEx(hdc, 0, 0, None);
+                        let _ = FillRect(hdc, &rc, br);
+                    } else {
+                        let bg_col = if !app_ptr.is_null() {
+                            (*app_ptr).palette().bg_input
+                        } else {
+                            COL_BG_INPUT
+                        };
+                        fill_solid_rect(hdc, rc, bg_col);
+                    }
                     let font_res = SendMessageW(hwnd, WM_GETFONT, None, None);
                     let old_f = if font_res.0 != 0 {
                         Some(SelectObject(hdc, HGDIOBJ(font_res.0 as *mut _)))
@@ -23961,47 +24789,125 @@ fn draw_icon_check(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
 }
 
 fn draw_icon_back(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = ((rc.right - rc.left).min(rc.bottom - rc.top) * 26 / 100).max(3);
-    unsafe {
-        let pen = create_rounded_icon_pen(color, stroke_w);
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = MoveToEx(hdc, cx + r, cy, None);
-        let _ = LineTo(hdc, cx - r, cy);
-        let _ = MoveToEx(
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let r = (((rc.right - rc.left).min(rc.bottom - rc.top) as f32) * 0.25).max(3.5);
+    let head = (r * 0.65).max(2.5);
+    let sw = (stroke_w as f32).max(1.4);
+    let _ = gdip::draw_line(hdc, cx + r, cy, cx - r, cy, color, sw)
+        && gdip::draw_polyline(
             hdc,
-            cx - r + (r * 7 / 10).max(2),
-            cy - (r * 7 / 10).max(2),
-            None,
+            &[
+                (cx - r + head, cy - head),
+                (cx - r, cy),
+                (cx - r + head, cy + head),
+            ],
+            color,
+            sw,
+            false,
         );
-        let _ = LineTo(hdc, cx - r, cy);
-        let _ = LineTo(hdc, cx - r + (r * 7 / 10).max(2), cy + (r * 7 / 10).max(2));
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-    }
 }
 
 fn draw_icon_forward(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = ((rc.right - rc.left).min(rc.bottom - rc.top) * 26 / 100).max(3);
-    unsafe {
-        let pen = create_rounded_icon_pen(color, stroke_w);
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = MoveToEx(hdc, cx - r, cy, None);
-        let _ = LineTo(hdc, cx + r, cy);
-        let _ = MoveToEx(
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let r = (((rc.right - rc.left).min(rc.bottom - rc.top) as f32) * 0.25).max(3.5);
+    let head = (r * 0.65).max(2.5);
+    let sw = (stroke_w as f32).max(1.4);
+    let _ = gdip::draw_line(hdc, cx - r, cy, cx + r, cy, color, sw)
+        && gdip::draw_polyline(
             hdc,
-            cx + r - (r * 7 / 10).max(2),
-            cy - (r * 7 / 10).max(2),
-            None,
+            &[
+                (cx + r - head, cy - head),
+                (cx + r, cy),
+                (cx + r - head, cy + head),
+            ],
+            color,
+            sw,
+            false,
         );
-        let _ = LineTo(hdc, cx + r, cy);
-        let _ = LineTo(hdc, cx + r - (r * 7 / 10).max(2), cy + (r * 7 / 10).max(2));
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-    }
+}
+
+fn draw_icon_shield(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top).max(12) as f32;
+    let ox = rc.left as f32 + ((rc.right - rc.left) as f32 - sz) * 0.5;
+    let oy = rc.top as f32 + ((rc.bottom - rc.top) as f32 - sz) * 0.5;
+    let g = |u: f32, v: f32| (ox + u * sz / 20.0, oy + v * sz / 20.0);
+    let sw = (stroke_w as f32).max(1.3);
+    let _ = gdip::draw_polyline(
+        hdc,
+        &[
+            g(10.0, 2.5),
+            g(16.5, 5.0),
+            g(16.5, 10.5),
+            g(10.0, 17.5),
+            g(3.5, 10.5),
+            g(3.5, 5.0),
+        ],
+        color,
+        sw,
+        true,
+    );
+}
+
+fn draw_icon_info(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top).max(12) as f32;
+    let ox = rc.left as f32 + ((rc.right - rc.left) as f32 - sz) * 0.5;
+    let oy = rc.top as f32 + ((rc.bottom - rc.top) as f32 - sz) * 0.5;
+    let sw = (stroke_w as f32).max(1.3);
+    let pad = sz * 0.14;
+    let _ = gdip::draw_ellipse(
+        hdc,
+        ox + pad,
+        oy + pad,
+        sz - pad * 2.0,
+        sz - pad * 2.0,
+        color,
+        sw,
+    );
+    let cx = ox + sz * 0.5;
+    let _ = gdip::draw_line(hdc, cx, oy + sz * 0.45, cx, oy + sz * 0.72, color, sw);
+    let _ = gdip::draw_line(
+        hdc,
+        cx,
+        oy + sz * 0.30,
+        cx,
+        oy + sz * 0.34,
+        color,
+        sw * 1.15,
+    );
+}
+
+fn draw_icon_keyboard(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top).max(12) as f32;
+    let ox = rc.left as f32 + ((rc.right - rc.left) as f32 - sz) * 0.5;
+    let oy = rc.top as f32 + ((rc.bottom - rc.top) as f32 - sz) * 0.5;
+    let sw = (stroke_w as f32).max(1.3);
+    let box_rc = RECT {
+        left: (ox + sz * 0.10).round() as i32,
+        top: (oy + sz * 0.24).round() as i32,
+        right: (ox + sz * 0.90).round() as i32,
+        bottom: (oy + sz * 0.78).round() as i32,
+    };
+    draw_round_box_alpha(hdc, box_rc, 3, color, 0, color, 240);
+    let _ = gdip::draw_line(
+        hdc,
+        ox + sz * 0.26,
+        oy + sz * 0.44,
+        ox + sz * 0.74,
+        oy + sz * 0.44,
+        color,
+        sw * 0.85,
+    );
+    let _ = gdip::draw_line(
+        hdc,
+        ox + sz * 0.32,
+        oy + sz * 0.62,
+        ox + sz * 0.68,
+        oy + sz * 0.62,
+        color,
+        sw * 0.85,
+    );
 }
 
 fn draw_icon_palette(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
@@ -24196,104 +25102,110 @@ fn draw_icon_reload(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32, loading:
         draw_round_box(hdc, stop_rc, rad, color, color);
         return;
     }
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = ((rc.right - rc.left).min(rc.bottom - rc.top) * 26 / 100).max(4);
-    let d = (r * 7 / 10).max(2);
-    unsafe {
-        let pen = create_rounded_icon_pen(color, stroke_w);
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = Arc(
-            hdc,
-            cx - r,
-            cy - r,
-            cx + r,
-            cy + r,
-            cx + d,
-            cy - d,
-            cx + r,
-            cy + 1,
-        );
-        let tip = (r / 2).max(3);
-        let _ = MoveToEx(hdc, cx + d - tip, cy - d, None);
-        let _ = LineTo(hdc, cx + d, cy - d);
-        let _ = LineTo(hdc, cx + d, cy - d - tip);
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-    }
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let r = (((rc.right - rc.left).min(rc.bottom - rc.top) as f32) * 0.25).max(4.0);
+    let sw = (stroke_w as f32).max(1.4);
+    let d = r * 0.707;
+    let tip = (r * 0.48).max(3.0);
+    let _ = gdip::draw_arc(
+        hdc,
+        cx - r,
+        cy - r,
+        r * 2.0,
+        r * 2.0,
+        20.0,
+        290.0,
+        color,
+        sw,
+    ) && gdip::draw_polyline(
+        hdc,
+        &[
+            (cx + d - tip, cy - d),
+            (cx + d, cy - d),
+            (cx + d, cy - d - tip),
+        ],
+        color,
+        sw,
+        false,
+    );
 }
 
 fn draw_icon_close(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = ((rc.right - rc.left).min(rc.bottom - rc.top) * 22 / 100).max(3);
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let r = (((rc.right - rc.left).min(rc.bottom - rc.top) as f32) * 0.22).max(3.0);
+    let sw = (stroke_w as f32).max(1.4);
+    if gdip::draw_line(hdc, cx - r, cy - r, cx + r, cy + r, color, sw)
+        && gdip::draw_line(hdc, cx + r, cy - r, cx - r, cy + r, color, sw)
+    {
+        return;
+    }
+    let r_i = r.round() as i32;
+    let cx_i = cx.round() as i32;
+    let cy_i = cy.round() as i32;
     unsafe {
         let pen = create_rounded_icon_pen(color, stroke_w);
         let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = MoveToEx(hdc, cx - r, cy - r, None);
-        let _ = LineTo(hdc, cx + r, cy + r);
-        let _ = MoveToEx(hdc, cx + r, cy - r, None);
-        let _ = LineTo(hdc, cx - r, cy + r);
+        let _ = MoveToEx(hdc, cx_i - r_i, cy_i - r_i, None);
+        let _ = LineTo(hdc, cx_i + r_i, cy_i + r_i);
+        let _ = MoveToEx(hdc, cx_i + r_i, cy_i - r_i, None);
+        let _ = LineTo(hdc, cx_i - r_i, cy_i + r_i);
         SelectObject(hdc, old_p);
         let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
 
 fn draw_icon_plus(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let r = ((rc.right - rc.left).min(rc.bottom - rc.top) * 24 / 100).max(3);
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let r = (((rc.right - rc.left).min(rc.bottom - rc.top) as f32) * 0.24).max(3.0);
+    let sw = (stroke_w as f32).max(1.4);
+    if gdip::draw_line(hdc, cx - r, cy, cx + r, cy, color, sw)
+        && gdip::draw_line(hdc, cx, cy - r, cx, cy + r, color, sw)
+    {
+        return;
+    }
+    let r_i = r.round() as i32;
+    let cx_i = cx.round() as i32;
+    let cy_i = cy.round() as i32;
     unsafe {
         let pen = create_rounded_icon_pen(color, stroke_w);
         let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = MoveToEx(hdc, cx - r, cy, None);
-        let _ = LineTo(hdc, cx + r, cy);
-        let _ = MoveToEx(hdc, cx, cy - r, None);
-        let _ = LineTo(hdc, cx, cy + r);
+        let _ = MoveToEx(hdc, cx_i - r_i, cy_i, None);
+        let _ = LineTo(hdc, cx_i + r_i, cy_i);
+        let _ = MoveToEx(hdc, cx_i, cy_i - r_i, None);
+        let _ = LineTo(hdc, cx_i, cy_i + r_i);
         SelectObject(hdc, old_p);
         let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
 
 fn draw_icon_chevron(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32, right: bool) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let rx = ((rc.right - rc.left).min(rc.bottom - rc.top) * 16 / 100).max(2);
-    let ry = ((rc.right - rc.left).min(rc.bottom - rc.top) * 24 / 100).max(3);
-    unsafe {
-        let pen = create_rounded_icon_pen(color, stroke_w);
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        if right {
-            let _ = MoveToEx(hdc, cx - rx, cy - ry, None);
-            let _ = LineTo(hdc, cx + rx, cy);
-            let _ = LineTo(hdc, cx - rx, cy + ry);
-        } else {
-            let _ = MoveToEx(hdc, cx + rx, cy - ry, None);
-            let _ = LineTo(hdc, cx - rx, cy);
-            let _ = LineTo(hdc, cx + rx, cy + ry);
-        }
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-    }
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top) as f32;
+    let rx = (sz * 0.16).max(2.0);
+    let ry = (sz * 0.24).max(3.0);
+    let sw = (stroke_w as f32).max(1.4);
+    let pts = if right {
+        [(cx - rx, cy - ry), (cx + rx, cy), (cx - rx, cy + ry)]
+    } else {
+        [(cx + rx, cy - ry), (cx - rx, cy), (cx + rx, cy + ry)]
+    };
+    let _ = gdip::draw_polyline(hdc, &pts, color, sw, false);
 }
 
 fn draw_icon_search(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
-    let cx = (rc.left + rc.right) / 2 - 1;
-    let cy = (rc.top + rc.bottom) / 2 - 1;
-    let r = ((rc.right - rc.left).min(rc.bottom - rc.top) * 22 / 100).max(4);
-    unsafe {
-        let pen = create_rounded_icon_pen(color, stroke_w);
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
-        let hx = cx + (r * 7 / 10);
-        let hy = cy + (r * 7 / 10);
-        let _ = MoveToEx(hdc, hx, hy, None);
-        let _ = LineTo(hdc, hx + (r * 6 / 10).max(3), hy + (r * 6 / 10).max(3));
-        SelectObject(hdc, old_b);
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-    }
+    let cx = ((rc.left + rc.right) as f32) * 0.5 - 1.0;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5 - 1.0;
+    let r = (((rc.right - rc.left).min(rc.bottom - rc.top) as f32) * 0.22).max(4.0);
+    let sw = (stroke_w as f32).max(1.4);
+    let hx = cx + r * 0.72;
+    let hy = cy + r * 0.72;
+    let len = (r * 0.62).max(3.0);
+    let _ = gdip::draw_ellipse(hdc, cx - r, cy - r, r * 2.0, r * 2.0, color, sw)
+        && gdip::draw_line(hdc, hx, hy, hx + len, hy + len, color, sw);
 }
 
 fn draw_icon_star(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32, filled: bool) {
@@ -24328,20 +25240,39 @@ fn draw_icon_star(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32, filled: bo
 }
 
 fn draw_icon_menu(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let rx = ((rc.right - rc.left).min(rc.bottom - rc.top) * 26 / 100).max(4);
-    let dy = ((rc.right - rc.left).min(rc.bottom - rc.top) * 18 / 100).max(3);
-    unsafe {
-        let pen = create_rounded_icon_pen(color, stroke_w);
-        let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
-        for y in [cy - dy, cy, cy + dy] {
-            let _ = MoveToEx(hdc, cx - rx, y, None);
-            let _ = LineTo(hdc, cx + rx, y);
-        }
-        SelectObject(hdc, old_p);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top) as f32;
+    let rx = (sz * 0.26).max(4.0);
+    let dy = (sz * 0.19).max(3.0);
+    let sw = (stroke_w as f32).max(1.4);
+    for y in [cy - dy, cy, cy + dy] {
+        let _ = gdip::draw_line(hdc, cx - rx, y, cx + rx, y, color, sw);
     }
+}
+
+fn draw_icon_tabs_rail(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top).max(12) as f32;
+    let cx = ((rc.left + rc.right) as f32) * 0.5;
+    let cy = ((rc.top + rc.bottom) as f32) * 0.5;
+    let box_sz = sz * 0.48;
+    let off = sz * 0.08;
+    let sw = (stroke_w as f32).max(1.4);
+    let back_rc = RECT {
+        left: (cx - box_sz * 0.5 + off).round() as i32,
+        top: (cy - box_sz * 0.5 - off).round() as i32,
+        right: (cx + box_sz * 0.5 + off).round() as i32,
+        bottom: (cy + box_sz * 0.5 - off).round() as i32,
+    };
+    let front_rc = RECT {
+        left: (cx - box_sz * 0.5 - off).round() as i32,
+        top: (cy - box_sz * 0.5 + off).round() as i32,
+        right: (cx + box_sz * 0.5 - off).round() as i32,
+        bottom: (cy + box_sz * 0.5 + off).round() as i32,
+    };
+    let _ = gdip::fill_round_rect(hdc, back_rc, 3, color, 0, color, 200);
+    let _ = gdip::fill_round_rect(hdc, front_rc, 3, color, 35, color, 255);
+    let _ = sw;
 }
 
 fn draw_icon_bookmark_ribbon(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
@@ -24518,6 +25449,21 @@ fn hit_target_anim_slot(target: HitTarget) -> Option<u8> {
 }
 
 fn draw_round_box(hdc: HDC, rc: RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    draw_round_box_alpha(hdc, rc, radius, fill, 255, border, 255);
+}
+
+fn draw_round_box_alpha(
+    hdc: HDC,
+    rc: RECT,
+    radius: i32,
+    fill: COLORREF,
+    fill_alpha: u8,
+    border: COLORREF,
+    border_alpha: u8,
+) {
+    if gdip::fill_round_rect(hdc, rc, radius, fill, fill_alpha, border, border_alpha) {
+        return;
+    }
     unsafe {
         let brush = CreateSolidBrush(fill);
         let pen = CreatePen(PS_SOLID, 1, border);
@@ -24528,6 +25474,455 @@ fn draw_round_box(hdc: HDC, rc: RECT, radius: i32, fill: COLORREF, border: COLOR
         SelectObject(hdc, old_p);
         let _ = DeleteObject(HGDIOBJ(brush.0));
         let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
+fn windows_transparency_enabled() -> bool {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lpsubkey: PCWSTR,
+            lpvalue: PCWSTR,
+            dwflags: u32,
+            pdwtype: *mut u32,
+            pvdata: *mut u8,
+            pcbdata: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = -0x7FFF_FFFF_isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let mut val: u32 = 1;
+    let mut cb: u32 = 4;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut val).cast(),
+            &raw mut cb,
+        )
+    };
+    if rc == 0 { val != 0 } else { true }
+}
+
+mod gdip {
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct GdiplusStartupInput {
+        gdiplus_version: u32,
+        debug_event_callback: usize,
+        suppress_background_thread: i32,
+        suppress_external_codecs: i32,
+    }
+
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    struct GdipApi {
+        create_from_hdc: unsafe extern "system" fn(isize, *mut usize) -> i32,
+        delete_graphics: unsafe extern "system" fn(usize) -> i32,
+        set_smoothing_mode: unsafe extern "system" fn(usize, i32) -> i32,
+        create_solid_fill: unsafe extern "system" fn(u32, *mut usize) -> i32,
+        delete_brush: unsafe extern "system" fn(usize) -> i32,
+        create_pen1: unsafe extern "system" fn(u32, f32, i32, *mut usize) -> i32,
+        set_pen_start_cap: unsafe extern "system" fn(usize, i32) -> i32,
+        set_pen_end_cap: unsafe extern "system" fn(usize, i32) -> i32,
+        set_pen_line_join: unsafe extern "system" fn(usize, i32) -> i32,
+        delete_pen: unsafe extern "system" fn(usize) -> i32,
+        create_path: unsafe extern "system" fn(i32, *mut usize) -> i32,
+        delete_path: unsafe extern "system" fn(usize) -> i32,
+        add_path_arc: unsafe extern "system" fn(usize, f32, f32, f32, f32, f32, f32) -> i32,
+        add_path_line: unsafe extern "system" fn(usize, f32, f32, f32, f32) -> i32,
+        close_path_figure: unsafe extern "system" fn(usize) -> i32,
+        fill_path: unsafe extern "system" fn(usize, usize, usize) -> i32,
+        draw_path: unsafe extern "system" fn(usize, usize, usize) -> i32,
+        draw_line: unsafe extern "system" fn(usize, usize, f32, f32, f32, f32) -> i32,
+        draw_ellipse: unsafe extern "system" fn(usize, usize, f32, f32, f32, f32) -> i32,
+        draw_arc: unsafe extern "system" fn(usize, usize, f32, f32, f32, f32, f32, f32) -> i32,
+        create_line_brush_from_rect:
+            unsafe extern "system" fn(*const GpRectF, u32, u32, i32, i32, *mut usize) -> i32,
+        set_line_preset_blend: unsafe extern "system" fn(usize, *const u32, *const f32, i32) -> i32,
+        fill_rectangle: unsafe extern "system" fn(usize, usize, f32, f32, f32, f32) -> i32,
+    }
+
+    #[allow(clippy::missing_transmute_annotations)]
+    fn api() -> Option<&'static GdipApi> {
+        static API: OnceLock<Option<GdipApi>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let hmod = LoadLibraryW(w!("gdiplus.dll")).ok()?;
+            macro_rules! load_fn {
+                ($name:expr) => {{
+                    let ptr = GetProcAddress(hmod, $name)?;
+                    std::mem::transmute(ptr)
+                }};
+            }
+            let startup: unsafe extern "system" fn(
+                *mut usize,
+                *const GdiplusStartupInput,
+                *mut std::ffi::c_void,
+            ) -> i32 = load_fn!(windows::core::s!("GdiplusStartup"));
+            let mut tok: usize = 0;
+            let input = GdiplusStartupInput {
+                gdiplus_version: 1,
+                debug_event_callback: 0,
+                suppress_background_thread: 0,
+                suppress_external_codecs: 0,
+            };
+            if startup(&raw mut tok, &raw const input, std::ptr::null_mut()) != 0 {
+                return None;
+            }
+            Some(GdipApi {
+                create_from_hdc: load_fn!(windows::core::s!("GdipCreateFromHDC")),
+                delete_graphics: load_fn!(windows::core::s!("GdipDeleteGraphics")),
+                set_smoothing_mode: load_fn!(windows::core::s!("GdipSetSmoothingMode")),
+                create_solid_fill: load_fn!(windows::core::s!("GdipCreateSolidFill")),
+                delete_brush: load_fn!(windows::core::s!("GdipDeleteBrush")),
+                create_pen1: load_fn!(windows::core::s!("GdipCreatePen1")),
+                set_pen_start_cap: load_fn!(windows::core::s!("GdipSetPenStartCap")),
+                set_pen_end_cap: load_fn!(windows::core::s!("GdipSetPenEndCap")),
+                set_pen_line_join: load_fn!(windows::core::s!("GdipSetPenLineJoin")),
+                delete_pen: load_fn!(windows::core::s!("GdipDeletePen")),
+                create_path: load_fn!(windows::core::s!("GdipCreatePath")),
+                delete_path: load_fn!(windows::core::s!("GdipDeletePath")),
+                add_path_arc: load_fn!(windows::core::s!("GdipAddPathArc")),
+                add_path_line: load_fn!(windows::core::s!("GdipAddPathLine")),
+                close_path_figure: load_fn!(windows::core::s!("GdipClosePathFigure")),
+                fill_path: load_fn!(windows::core::s!("GdipFillPath")),
+                draw_path: load_fn!(windows::core::s!("GdipDrawPath")),
+                draw_line: load_fn!(windows::core::s!("GdipDrawLine")),
+                draw_ellipse: load_fn!(windows::core::s!("GdipDrawEllipse")),
+                draw_arc: load_fn!(windows::core::s!("GdipDrawArc")),
+                create_line_brush_from_rect: load_fn!(windows::core::s!(
+                    "GdipCreateLineBrushFromRect"
+                )),
+                set_line_preset_blend: load_fn!(windows::core::s!("GdipSetLinePresetBlend")),
+                fill_rectangle: load_fn!(windows::core::s!("GdipFillRectangle")),
+            })
+        })
+        .as_ref()
+    }
+
+    #[repr(C)]
+    struct GpRectF {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
+    #[inline]
+    pub fn argb(col: COLORREF, alpha: u8) -> u32 {
+        let r = col.0 & 0xFF;
+        let g = (col.0 >> 8) & 0xFF;
+        let b = (col.0 >> 16) & 0xFF;
+        ((alpha as u32) << 24) | (r << 16) | (g << 8) | b
+    }
+
+    pub fn fill_round_rect(
+        hdc: HDC,
+        rc: RECT,
+        radius: i32,
+        fill: COLORREF,
+        fill_alpha: u8,
+        border: COLORREF,
+        border_alpha: u8,
+    ) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return false;
+        }
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let _ = (a.set_smoothing_mode)(gfx, 4); // SmoothingModeAntiAlias
+            let w = (rc.right - rc.left) as f32 - 1.0;
+            let h = (rc.bottom - rc.top) as f32 - 1.0;
+            let x = rc.left as f32;
+            let y = rc.top as f32;
+            let d = ((radius.max(1) as f32) * 1.4).min(w).min(h).max(2.0);
+
+            let mut path: usize = 0;
+            if (a.create_path)(0, &raw mut path) == 0 && path != 0 {
+                let _ = (a.add_path_arc)(path, x, y, d, d, 180.0, 90.0);
+                let _ = (a.add_path_arc)(path, x + w - d, y, d, d, 270.0, 90.0);
+                let _ = (a.add_path_arc)(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+                let _ = (a.add_path_arc)(path, x, y + h - d, d, d, 90.0, 90.0);
+                let _ = (a.close_path_figure)(path);
+
+                if fill_alpha > 0 {
+                    let mut brush: usize = 0;
+                    if (a.create_solid_fill)(argb(fill, fill_alpha), &raw mut brush) == 0
+                        && brush != 0
+                    {
+                        let _ = (a.fill_path)(gfx, brush, path);
+                        let _ = (a.delete_brush)(brush);
+                    }
+                }
+                if border_alpha > 0 && (border != fill || border_alpha != fill_alpha) {
+                    let mut pen: usize = 0;
+                    if (a.create_pen1)(argb(border, border_alpha), 1.0, 2, &raw mut pen) == 0
+                        && pen != 0
+                    {
+                        let _ = (a.draw_path)(gfx, pen, path);
+                        let _ = (a.delete_pen)(pen);
+                    }
+                }
+                let _ = (a.delete_path)(path);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
+    }
+
+    pub fn draw_line(
+        hdc: HDC,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: COLORREF,
+        stroke_w: f32,
+    ) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let _ = (a.set_smoothing_mode)(gfx, 4);
+            let mut pen: usize = 0;
+            if (a.create_pen1)(argb(color, 255), stroke_w.max(1.0), 2, &raw mut pen) == 0
+                && pen != 0
+            {
+                let _ = (a.set_pen_start_cap)(pen, 2); // LineCapRound
+                let _ = (a.set_pen_end_cap)(pen, 2);
+                let _ = (a.draw_line)(gfx, pen, x1, y1, x2, y2);
+                let _ = (a.delete_pen)(pen);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
+    }
+
+    pub fn draw_polyline(
+        hdc: HDC,
+        pts: &[(f32, f32)],
+        color: COLORREF,
+        stroke_w: f32,
+        closed: bool,
+    ) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        if pts.len() < 2 {
+            return false;
+        }
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let _ = (a.set_smoothing_mode)(gfx, 4);
+            let mut path: usize = 0;
+            if (a.create_path)(0, &raw mut path) == 0 && path != 0 {
+                for w in pts.windows(2) {
+                    let _ = (a.add_path_line)(path, w[0].0, w[0].1, w[1].0, w[1].1);
+                }
+                if closed {
+                    let _ = (a.close_path_figure)(path);
+                }
+                let mut pen: usize = 0;
+                if (a.create_pen1)(argb(color, 255), stroke_w.max(1.0), 2, &raw mut pen) == 0
+                    && pen != 0
+                {
+                    let _ = (a.set_pen_start_cap)(pen, 2);
+                    let _ = (a.set_pen_end_cap)(pen, 2);
+                    let _ = (a.set_pen_line_join)(pen, 2); // LineJoinRound
+                    let _ = (a.draw_path)(gfx, pen, path);
+                    let _ = (a.delete_pen)(pen);
+                }
+                let _ = (a.delete_path)(path);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
+    }
+
+    pub fn draw_ellipse(
+        hdc: HDC,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: COLORREF,
+        stroke_w: f32,
+    ) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let _ = (a.set_smoothing_mode)(gfx, 4);
+            let mut pen: usize = 0;
+            if (a.create_pen1)(argb(color, 255), stroke_w.max(1.0), 2, &raw mut pen) == 0
+                && pen != 0
+            {
+                let _ = (a.draw_ellipse)(gfx, pen, x, y, w, h);
+                let _ = (a.delete_pen)(pen);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_arc(
+        hdc: HDC,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        start_deg: f32,
+        sweep_deg: f32,
+        color: COLORREF,
+        stroke_w: f32,
+    ) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let _ = (a.set_smoothing_mode)(gfx, 4);
+            let mut pen: usize = 0;
+            if (a.create_pen1)(argb(color, 255), stroke_w.max(1.0), 2, &raw mut pen) == 0
+                && pen != 0
+            {
+                let _ = (a.set_pen_start_cap)(pen, 2);
+                let _ = (a.set_pen_end_cap)(pen, 2);
+                let _ = (a.draw_arc)(gfx, pen, x, y, w, h, start_deg, sweep_deg);
+                let _ = (a.delete_pen)(pen);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
+    }
+
+    pub fn fill_rect_alpha(hdc: HDC, rc: RECT, color: COLORREF, alpha: u8) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return false;
+        }
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let mut brush: usize = 0;
+            if (a.create_solid_fill)(argb(color, alpha), &raw mut brush) == 0 && brush != 0 {
+                let _ = (a.fill_rectangle)(
+                    gfx,
+                    brush,
+                    rc.left as f32,
+                    rc.top as f32,
+                    (rc.right - rc.left) as f32,
+                    (rc.bottom - rc.top) as f32,
+                );
+                let _ = (a.delete_brush)(brush);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
+    }
+
+    pub fn paint_atmospheric_backdrop(hdc: HDC, rc: RECT, theme: BrowserTheme) -> bool {
+        let Some(a) = api() else {
+            return false;
+        };
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return false;
+        }
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        let x = rc.left as f32;
+        let y = rc.top as f32;
+        let (c_base, glow_tr, glow_bl) = match theme {
+            BrowserTheme::Graphite => (
+                rgb(0x12, 0x13, 0x1A),
+                rgb(0x78, 0x60, 0xBA),
+                rgb(0x60, 0x4B, 0x9C),
+            ),
+            BrowserTheme::Midnight => (
+                rgb(0x0D, 0x11, 0x1A),
+                rgb(0x36, 0x62, 0x9E),
+                rgb(0x28, 0x4C, 0x7E),
+            ),
+        };
+        unsafe {
+            let mut gfx: usize = 0;
+            if (a.create_from_hdc)(hdc.0 as isize, &raw mut gfx) != 0 || gfx == 0 {
+                return false;
+            }
+            let mut base_b: usize = 0;
+            if (a.create_solid_fill)(argb(c_base, 255), &raw mut base_b) == 0 && base_b != 0 {
+                let _ = (a.fill_rectangle)(gfx, base_b, x, y, w, h);
+                let _ = (a.delete_brush)(base_b);
+            }
+            // Continuous diagonal atmospheric glow: bottom-left & top-right lavender sweeps
+            // fading smoothly to 0 alpha through the dark smoked graphite center.
+            let gr_rect = GpRectF {
+                x,
+                y,
+                width: w.max(1.0),
+                height: h.max(1.0),
+            };
+            let mut lb1: usize = 0;
+            if (a.create_line_brush_from_rect)(
+                &raw const gr_rect,
+                argb(glow_bl, 92),
+                argb(glow_tr, 118),
+                3, // LinearGradientModeBackwardDiagonal (top-right -> bottom-left? or vice-versa)
+                0,
+                &raw mut lb1,
+            ) == 0
+                && lb1 != 0
+            {
+                let colors = [
+                    argb(glow_bl, 96),
+                    argb(glow_bl, 0),
+                    argb(glow_tr, 0),
+                    argb(glow_tr, 122),
+                ];
+                let positions = [0.0_f32, 0.36_f32, 0.64_f32, 1.0_f32];
+                let _ = (a.set_line_preset_blend)(
+                    lb1,
+                    colors.as_ptr(),
+                    positions.as_ptr(),
+                    colors.len() as i32,
+                );
+                let _ = (a.fill_rectangle)(gfx, lb1, x, y, w, h);
+                let _ = (a.delete_brush)(lb1);
+            }
+            let _ = (a.delete_graphics)(gfx);
+        }
+        true
     }
 }
 
@@ -25477,6 +26872,461 @@ extern "system" fn library_panel_wnd_proc(
                 let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
                 let _ = DeleteDC(mem_dc);
                 let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+const WORKSPACE_MENU_POPUP_CLASS: PCWSTR = w!("KitbwWorkspaceMenuPopup");
+const WORKSPACE_MENU_W: i32 = 256;
+const WORKSPACE_MENU_ROW_H: i32 = 34;
+const WORKSPACE_MENU_PAD_V: i32 = 8;
+const WORKSPACE_MENU_PAD_H: i32 = 8;
+const WORKSPACE_MENU_DIV_H: i32 = 9;
+
+impl BrowserApp {
+    fn workspace_menu_total_items(&self) -> usize {
+        self.workspaces.len() + 3
+    }
+
+    fn workspace_menu_item_enabled(&self, idx: usize) -> bool {
+        let ws_count = self.workspaces.len();
+        if idx == ws_count + 2 {
+            ws_count > 1
+        } else {
+            idx < ws_count + 3
+        }
+    }
+
+    fn workspace_menu_row_rect(&self, idx: usize, dpi: i32, popup_w: i32) -> RECT {
+        let pad_v = mul_div(WORKSPACE_MENU_PAD_V, dpi, 96);
+        let pad_h = mul_div(WORKSPACE_MENU_PAD_H, dpi, 96);
+        let row_h = mul_div(WORKSPACE_MENU_ROW_H, dpi, 96);
+        let div_h = mul_div(WORKSPACE_MENU_DIV_H, dpi, 96);
+        let ws_count = self.workspaces.len();
+        let top = if idx < ws_count {
+            pad_v + (idx as i32) * row_h
+        } else {
+            pad_v + (ws_count as i32) * row_h + div_h + ((idx - ws_count) as i32) * row_h
+        };
+        RECT {
+            left: pad_h,
+            top,
+            right: popup_w - pad_h,
+            bottom: top + row_h,
+        }
+    }
+
+    fn ensure_workspace_menu_popup_created(&mut self) -> bool {
+        if !self.workspace_menu_hwnd.is_invalid() {
+            return true;
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        if !self.workspace_menu_class_registered {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(workspace_menu_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: unsafe { LoadCursorW(None, IDC_HAND).unwrap_or_default() },
+                lpszClassName: WORKSPACE_MENU_POPUP_CLASS,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+            self.workspace_menu_class_registered = true;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                WORKSPACE_MENU_POPUP_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                Some(self.hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut BrowserApp) as isize);
+            let corner_pref: i32 = 2; // DWMWCP_ROUND
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                (&raw const corner_pref).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+        self.workspace_menu_hwnd = hwnd;
+        true
+    }
+
+    fn open_workspace_menu(&mut self) {
+        if self.hwnd.is_invalid() || !self.ensure_workspace_menu_popup_created() {
+            return;
+        }
+        self.workspace_menu_open = true;
+        self.workspace_menu_hover = None;
+        self.workspace_menu_focus_idx = self
+            .active_workspace_idx
+            .min(self.workspaces.len().saturating_sub(1));
+        let dpi = self.layout.dpi.max(96) as i32;
+        let popup_w = mul_div(WORKSPACE_MENU_W, dpi, 96);
+        let row_h = mul_div(WORKSPACE_MENU_ROW_H, dpi, 96);
+        let pad_v = mul_div(WORKSPACE_MENU_PAD_V, dpi, 96);
+        let div_h = mul_div(WORKSPACE_MENU_DIV_H, dpi, 96);
+        let total = self.workspace_menu_total_items() as i32;
+        let popup_h = total * row_h + pad_v * 2 + div_h;
+        let btn = self.layout.workspace_btn_rect;
+        let mut pt = POINT {
+            x: btn.left,
+            y: btn.bottom + mul_div(6, dpi, 96),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                self.workspace_menu_hwnd,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                pt.x,
+                pt.y,
+                popup_w,
+                popup_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+            );
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                self.workspace_menu_hwnd,
+            ));
+            let _ = InvalidateRect(Some(self.workspace_menu_hwnd), None, false);
+        }
+    }
+
+    fn close_workspace_menu(&mut self, restore_focus: bool) {
+        self.workspace_menu_open = false;
+        self.workspace_menu_hover = None;
+        if !self.workspace_menu_hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.workspace_menu_hwnd, SW_HIDE);
+            }
+        }
+        if restore_focus && !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.hwnd));
+            }
+        }
+    }
+
+    fn invoke_workspace_menu_item(&mut self, idx: usize) {
+        if !self.workspace_menu_item_enabled(idx) {
+            return;
+        }
+        let ws_count = self.workspaces.len();
+        self.close_workspace_menu(true);
+        if idx < ws_count {
+            self.switch_workspace(idx);
+        } else if idx == ws_count {
+            let default_name = format!("Workspace {}", self.next_workspace_id);
+            if let Some(name) = prompt_group_name_dialog(self.hwnd, &default_name) {
+                self.create_workspace(name);
+            }
+        } else if idx == ws_count + 1 {
+            let cur = self
+                .workspaces
+                .get(self.active_workspace_idx)
+                .map(|w| w.name.clone())
+                .unwrap_or_else(|| "Main".to_string());
+            if let Some(name) = prompt_group_name_dialog(self.hwnd, &cur) {
+                self.rename_active_workspace(name);
+            }
+        } else if idx == ws_count + 2 {
+            let cur_idx = self.active_workspace_idx;
+            self.delete_workspace(cur_idx);
+        }
+    }
+
+    fn paint_workspace_menu_popup(&self, hdc: HDC, client_rc: RECT) {
+        let pal = self.palette();
+        let dpi = self.layout.dpi.max(96) as i32;
+        let popup_w = client_rc.right - client_rc.left;
+        draw_round_box(
+            hdc,
+            client_rc,
+            mul_div(12, dpi, 96),
+            pal.bg_card,
+            pal.border_subtle,
+        );
+
+        let ws_count = self.workspaces.len();
+        let total = self.workspace_menu_total_items();
+        let div_y = mul_div(WORKSPACE_MENU_PAD_V, dpi, 96)
+            + (ws_count as i32) * mul_div(WORKSPACE_MENU_ROW_H, dpi, 96)
+            + mul_div(WORKSPACE_MENU_DIV_H, dpi, 96) / 2;
+        let div_rc = RECT {
+            left: mul_div(WORKSPACE_MENU_PAD_H + 4, dpi, 96),
+            top: div_y,
+            right: popup_w - mul_div(WORKSPACE_MENU_PAD_H + 4, dpi, 96),
+            bottom: div_y + 1,
+        };
+        let _ = gdip::fill_rect_alpha(hdc, div_rc, pal.border_subtle, 110);
+
+        for idx in 0..total {
+            let r = self.workspace_menu_row_rect(idx, dpi, popup_w);
+            let enabled = self.workspace_menu_item_enabled(idx);
+            let hovered = self.workspace_menu_hover == Some(idx) && enabled;
+            let focused = self.workspace_menu_focus_idx == idx && enabled;
+            if hovered || focused {
+                draw_round_box_alpha(
+                    hdc,
+                    r,
+                    mul_div(8, dpi, 96),
+                    pal.bg_btn_hover,
+                    if hovered { 185 } else { 130 },
+                    if focused {
+                        pal.accent
+                    } else {
+                        pal.border_subtle
+                    },
+                    if focused { 210 } else { 90 },
+                );
+            }
+            if idx < ws_count {
+                let ws = &self.workspaces[idx];
+                let active = idx == self.active_workspace_idx;
+                let chk_sz = mul_div(14, dpi, 96);
+                let chk_rc = RECT {
+                    left: r.left + mul_div(8, dpi, 96),
+                    top: r.top + ((r.bottom - r.top) - chk_sz) / 2,
+                    right: r.left + mul_div(8, dpi, 96) + chk_sz,
+                    bottom: r.top + ((r.bottom - r.top) + chk_sz) / 2,
+                };
+                if active {
+                    draw_icon_check(hdc, chk_rc, pal.accent, self.icon_stroke_w());
+                }
+                let count = if active {
+                    self.tabs.tabs().len()
+                } else {
+                    ws.tabs.len().max(1)
+                };
+                let cnt_lbl = if count == 1 {
+                    "1 tab".to_string()
+                } else {
+                    format!("{count} tabs")
+                };
+                let cnt_w = mul_div(56, dpi, 96);
+                let mut cnt_rc = RECT {
+                    left: r.right - cnt_w - mul_div(8, dpi, 96),
+                    top: r.top,
+                    right: r.right - mul_div(8, dpi, 96),
+                    bottom: r.bottom,
+                };
+                draw_text_line(
+                    hdc,
+                    &cnt_lbl,
+                    &mut cnt_rc,
+                    self.fonts.small_font,
+                    if active {
+                        pal.accent
+                    } else {
+                        pal.text_secondary
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                let mut name_rc = RECT {
+                    left: chk_rc.right + mul_div(8, dpi, 96),
+                    top: r.top,
+                    right: cnt_rc.left - mul_div(6, dpi, 96),
+                    bottom: r.bottom,
+                };
+                draw_text_line(
+                    hdc,
+                    &ws.name,
+                    &mut name_rc,
+                    if active {
+                        self.fonts.ui_bold_font
+                    } else {
+                        self.fonts.ui_font
+                    },
+                    if active || hovered || focused {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            } else {
+                let label = if idx == ws_count {
+                    "New workspace..."
+                } else if idx == ws_count + 1 {
+                    "Rename current workspace..."
+                } else {
+                    "Delete current workspace"
+                };
+                let mut tr = RECT {
+                    left: r.left + mul_div(10, dpi, 96),
+                    top: r.top,
+                    right: r.right - mul_div(10, dpi, 96),
+                    bottom: r.bottom,
+                };
+                let col = if !enabled {
+                    pal.text_disabled
+                } else if hovered || focused {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                };
+                draw_text_line(
+                    hdc,
+                    label,
+                    &mut tr,
+                    self.fonts.ui_font,
+                    col,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn workspace_menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut BrowserApp;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let app = unsafe { &mut *ptr };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                }
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                unsafe {
+                    let mem_dc = CreateCompatibleDC(Some(hdc));
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+                    SetBkMode(mem_dc, TRANSPARENT);
+                    app.paint_workspace_menu_popup(mem_dc, rc);
+                    let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        Some(mem_dc),
+                        0,
+                        0,
+                        windows::Win32::Graphics::Gdi::SRCCOPY,
+                    );
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(mem_dc);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+            }
+            let dpi = app.layout.dpi.max(96) as i32;
+            let popup_w = rc.right - rc.left;
+            let total = app.workspace_menu_total_items();
+            let new_hov = (0..total).find(|&i| {
+                app.workspace_menu_item_enabled(i)
+                    && pt_in_rect(app.workspace_menu_row_rect(i, dpi, popup_w), pt)
+            });
+            if new_hov != app.workspace_menu_hover {
+                app.workspace_menu_hover = new_hov;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+            }
+            let dpi = app.layout.dpi.max(96) as i32;
+            let popup_w = rc.right - rc.left;
+            let total = app.workspace_menu_total_items();
+            if let Some(idx) = (0..total).find(|&i| {
+                app.workspace_menu_item_enabled(i)
+                    && pt_in_rect(app.workspace_menu_row_rect(i, dpi, popup_w), pt)
+            }) {
+                app.invoke_workspace_menu_item(idx);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let total = app.workspace_menu_total_items();
+            if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
+                app.close_workspace_menu(true);
+            } else if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0
+                || vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0
+            {
+                let idx = app.workspace_menu_focus_idx;
+                app.invoke_workspace_menu_item(idx);
+            } else if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN.0 && total > 0 {
+                for step in 1..=total {
+                    let cand = (app.workspace_menu_focus_idx + step) % total;
+                    if app.workspace_menu_item_enabled(cand) {
+                        app.workspace_menu_focus_idx = cand;
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            } else if vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_UP.0 && total > 0 {
+                for step in 1..=total {
+                    let cand = (app.workspace_menu_focus_idx + total - step) % total;
+                    if app.workspace_menu_item_enabled(cand) {
+                        app.workspace_menu_focus_idx = cand;
+                        break;
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 && app.workspace_menu_open {
+                app.close_workspace_menu(false);
             }
             LRESULT(0)
         }

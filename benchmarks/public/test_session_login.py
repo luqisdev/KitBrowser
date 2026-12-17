@@ -159,9 +159,9 @@ def run_login_flows(exe_path: str):
         time.sleep(0.3)
 
         # Flow 1: Switch to a blank tab and return
-        click_at(hwnd, 240, 19)
+        click_at(hwnd, 419, 19)
         time.sleep(0.5)
-        click_at(hwnd, 100, 19)
+        click_at(hwnd, 200, 19)
         time.sleep(0.5)
         nav_count = len([e for e in read_jsonl(log_path) if e.get("event") == "navigation_completed"])
         navigate_via_address_bar(hwnd, f"http://127.0.0.1:{port}/protected?tag=flow1_blank")
@@ -169,13 +169,13 @@ def run_login_flows(exe_path: str):
         time.sleep(0.3)
 
         # Flow 2: Switch to another loaded site and return
-        click_at(hwnd, 240, 19)
+        click_at(hwnd, 450, 19)
         time.sleep(0.3)
         nav_count = len([e for e in read_jsonl(log_path) if e.get("event") == "navigation_completed"])
         navigate_via_address_bar(hwnd, f"http://localhost:{port2}/other")
         wait_for_event(log_path, "navigation_completed", min_count=nav_count + 1)
         time.sleep(0.5)
-        click_at(hwnd, 100, 19)
+        click_at(hwnd, 200, 19)
         time.sleep(0.5)
         nav_count = len([e for e in read_jsonl(log_path) if e.get("event") == "navigation_completed"])
         navigate_via_address_bar(hwnd, f"http://127.0.0.1:{port}/protected?tag=flow2_other_site")
@@ -190,7 +190,7 @@ def run_login_flows(exe_path: str):
         assert menu_hwnd != 0, "Browser menu popup did not appear"
         click_at(menu_hwnd, 132, 157)
         time.sleep(1.5)
-        click_at(hwnd, 100, 19)
+        click_at(hwnd, 200, 19)
         time.sleep(0.5)
         nav_count = len([e for e in read_jsonl(log_path) if e.get("event") == "navigation_completed"])
         navigate_via_address_bar(hwnd, f"http://127.0.0.1:{port}/protected?tag=flow3_settings")

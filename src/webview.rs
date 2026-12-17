@@ -80,6 +80,7 @@ pub enum WebViewEvent {
     NavigationStarting {
         tab_id: TabId,
         epoch: u64,
+        navigation_id: u64,
         uri: String,
     },
     SourceChanged {
@@ -100,6 +101,7 @@ pub enum WebViewEvent {
     NavigationCompleted {
         tab_id: TabId,
         epoch: u64,
+        navigation_id: u64,
         is_success: bool,
         web_error_status: i32,
         uri: String,
@@ -1815,7 +1817,9 @@ fn register_nav_starting(
             move |_sender, args: Option<ICoreWebView2NavigationStartingEventArgs>| {
                 if let Some(args) = args {
                     let mut pwstr = windows_core::PWSTR::null();
+                    let mut nav_id = 0u64;
                     let uri = unsafe {
+                        let _ = args.NavigationId(&mut nav_id);
                         if args.Uri(&mut pwstr).is_ok() {
                             take_pwstr(pwstr)
                         } else {
@@ -1823,7 +1827,12 @@ fn register_nav_starting(
                         }
                     };
                     if !uri.is_empty() && uri != "about:blank" {
-                        sink(WebViewEvent::NavigationStarting { tab_id, epoch, uri });
+                        sink(WebViewEvent::NavigationStarting {
+                            tab_id,
+                            epoch,
+                            navigation_id: nav_id,
+                            uri,
+                        });
                     }
                 }
                 Ok(())
@@ -1936,9 +1945,11 @@ fn register_nav_completed(
             move |sender, args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
                 let mut is_success = BOOL::default();
                 let mut status = 0i32;
+                let mut nav_id = 0u64;
                 if let Some(args) = args {
                     unsafe {
                         let _ = args.IsSuccess(&mut is_success);
+                        let _ = args.NavigationId(&mut nav_id);
                         let mut err_status = Default::default();
                         if args.WebErrorStatus(&mut err_status).is_ok() {
                             status = err_status.0;
@@ -1954,6 +1965,7 @@ fn register_nav_completed(
                 sink(WebViewEvent::NavigationCompleted {
                     tab_id,
                     epoch,
+                    navigation_id: nav_id,
                     is_success: is_success.as_bool(),
                     web_error_status: status,
                     uri,
