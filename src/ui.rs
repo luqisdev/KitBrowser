@@ -7084,9 +7084,14 @@ impl BrowserApp {
                 self.ui_anim.anim_timer_active = false;
             }
             self.recompute_layout();
+            if self.downloads_panel_open {
+                self.sync_library_panel_popup();
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+        } else if self.downloads_panel_open {
+            self.invalidate_open_downloads_popup();
         }
         ok
     }
@@ -8951,6 +8956,24 @@ impl BrowserApp {
         true
     }
 
+    fn invalidate_open_downloads_popup(&mut self) {
+        if !self.downloads_panel_open {
+            return;
+        }
+        if !self.library_panel_hwnd.is_invalid()
+            && unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.library_panel_hwnd)
+                    .as_bool()
+            }
+        {
+            unsafe {
+                let _ = InvalidateRect(Some(self.library_panel_hwnd), None, false);
+            }
+        } else {
+            self.sync_library_panel_popup();
+        }
+    }
+
     fn on_download_progress_changed_event(
         &mut self,
         _tab_id: TabId,
@@ -8964,13 +8987,7 @@ impl BrowserApp {
             .update_progress(download_id, bytes_received, total_bytes)
             && self.downloads_panel_open
         {
-            unsafe {
-                let _ = InvalidateRect(
-                    Some(self.hwnd),
-                    Some(&self.layout.downloads_panel_rect),
-                    false,
-                );
-            }
+            self.invalidate_open_downloads_popup();
         }
     }
 
@@ -9087,9 +9104,14 @@ impl BrowserApp {
                 _ => {}
             }
             self.recompute_layout();
+            if self.downloads_panel_open {
+                self.sync_library_panel_popup();
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+        } else if self.downloads_panel_open {
+            self.invalidate_open_downloads_popup();
         }
     }
 
@@ -12149,9 +12171,14 @@ impl BrowserApp {
             ws.name = clean.chars().take(28).collect();
             self.schedule_session_save();
             self.recompute_layout();
+            if self.downloads_panel_open {
+                self.sync_library_panel_popup();
+            }
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
+        } else if self.downloads_panel_open {
+            self.invalidate_open_downloads_popup();
         }
     }
 
