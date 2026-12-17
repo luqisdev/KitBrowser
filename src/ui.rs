@@ -85,7 +85,9 @@ const WM_APP_WEBVIEW_EVENT: u32 = WM_USER + 42;
 const WM_APP_WINDOW_READY: u32 = WM_USER + 43;
 const WM_APP_UPDATE_CHECK_DONE: u32 = WM_USER + 44;
 const WM_APP_UPDATE_DOWNLOAD_UPDATED: u32 = WM_USER + 45;
+const WM_APP_DNS_STATUS_CHANGED: u32 = WM_USER + 46;
 const TIMER_AUTO_UPDATE_CHECK: usize = 201;
+const TIMER_DNS_ENV_RETRY: usize = 202;
 
 const ID_EDIT_ADDRESS: usize = 1001;
 const ID_EDIT_NEWTAB_SEARCH: usize = 1002;
@@ -361,8 +363,17 @@ enum HitTarget {
     SettingsAddCustomEngineButton,
     SettingsEditCustomEngineButton(usize),
     SettingsRemoveCustomEngineButton(usize),
-    SettingsNetworkVpnButton,
-    SettingsNetworkDnsButton,
+    ErrorSwitchSystemDnsButton,
+    ToolbarDnsButton,
+    DnsPopupCloseButton,
+    DnsPopupToggleButton,
+    DnsPopupRetryButton,
+    DnsPopupSwitchSystemButton,
+    DnsPopupSettingsLink,
+    SettingsDnsSystemButton,
+    SettingsDnsCloudflareButton,
+    SettingsDnsRetryButton,
+    SettingsDnsSwitchSystemButton,
     LeftRailTabsButton,
     LeftRailBookmarksButton,
     LeftRailDownloadsButton,
@@ -554,8 +565,18 @@ struct LayoutMetrics {
     st_engine_bing_btn_rect: RECT,
     st_custom_engines_add_rect: RECT,
     st_custom_engine_row_rects: Vec<(usize, RECT, RECT, RECT)>,
-    st_network_vpn_btn_rect: RECT,
-    st_network_dns_btn_rect: RECT,
+    st_network_dns_system_rect: RECT,
+    st_network_dns_cloudflare_rect: RECT,
+    st_network_dns_retry_rect: RECT,
+    st_network_dns_switch_system_rect: RECT,
+    error_dns_system_btn_rect: RECT,
+    toolbar_dns_btn_rect: RECT,
+    dns_popup_rect: RECT,
+    dns_popup_close_rect: RECT,
+    dns_popup_toggle_rect: RECT,
+    dns_popup_retry_rect: RECT,
+    dns_popup_switch_system_rect: RECT,
+    dns_popup_settings_link_rect: RECT,
     st_row_offer_restore_rect: RECT,
     st_offer_restore_toggle_btn_rect: RECT,
     st_row_ask_download_rect: RECT,
@@ -823,6 +844,9 @@ pub struct BrowserApp {
     update_download_state: crate::updater::UpdateDownloadState,
     update_bg_started: bool,
     update_is_installed_copy: bool,
+    dns_manager: crate::dns::DnsManager,
+    dns_popup_open: bool,
+    dns_env_retry_pending: Option<(TabId, u64, String, u8)>,
     addr_suggest_hwnd: HWND,
     addr_suggest_items: Vec<AddressSuggestion>,
     addr_suggest_selected: Option<usize>,
@@ -1152,6 +1176,21 @@ impl BrowserApp {
             bench_opts.downloads_dir_override.as_deref(),
             &profile_guard.user_data_folder,
         );
+        let mut dns_manager = crate::dns::DnsManager::new(
+            settings.effective().dns_mode,
+            HWND::default(),
+            WM_APP_DNS_STATUS_CHANGED,
+        );
+        let mut webview_host = WebViewHost::new(
+            user_data_folder,
+            bench_opts.simulate_no_webview2,
+            bench_opts.reuse_env,
+            bench_opts.scroll_restore_enabled,
+            bench_opts.early_nav_dispatch,
+        );
+        if dns_manager.mode == crate::settings::DnsMode::Cloudflare {
+            let _ = webview_host.set_dns_browser_args(dns_manager.additional_browser_arguments());
+        }
 
         let site_zooms = if is_private {
             std::collections::HashMap::new()
@@ -1203,13 +1242,7 @@ impl BrowserApp {
             settings,
             live_downloads: Vec::new(),
             default_downloads_dir,
-            webview_host: WebViewHost::new(
-                user_data_folder,
-                bench_opts.simulate_no_webview2,
-                bench_opts.reuse_env,
-                bench_opts.scroll_restore_enabled,
-                bench_opts.early_nav_dispatch,
-            ),
+            webview_host,
             event_queue: Rc::new(RefCell::new(Vec::new())),
             can_go_back: false,
             can_go_forward: false,
@@ -1304,6 +1337,9 @@ impl BrowserApp {
             update_download_state: crate::updater::UpdateDownloadState::Idle,
             update_bg_started: false,
             update_is_installed_copy: crate::updater::is_installed_copy(),
+            dns_manager,
+            dns_popup_open: false,
+            dns_env_retry_pending: None,
             addr_suggest_hwnd: HWND::default(),
             addr_suggest_items: Vec::new(),
             addr_suggest_selected: None,
@@ -1538,6 +1574,15 @@ impl BrowserApp {
                     app.update_download_state = guard.clone();
                 }
                 app.recompute_layout();
+                unsafe {
+                    let _ = InvalidateRect(Some(app.hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_APP_DNS_STATUS_CHANGED => {
+                app.dns_manager.sync_from_shared();
+                app.recompute_layout();
+                app.sync_library_panel_popup();
                 unsafe {
                     let _ = InvalidateRect(Some(app.hwnd), None, false);
                 }
@@ -2010,6 +2055,7 @@ impl BrowserApp {
         if self.bench_opts.open_settings_panel_on_start {
             self.open_settings_panel();
         }
+        self.dns_manager.set_notify_hwnd(self.hwnd);
 
         if self.bench_opts.open_browser_menu_on_start {
             self.open_browser_menu();
@@ -2385,6 +2431,90 @@ impl BrowserApp {
         } else {
             RECT::default()
         };
+        self.layout.dns_popup_rect = if self.dns_popup_open {
+            let p_w = self
+                .layout
+                .scale(330)
+                .min((width - self.layout.scale(24)).max(240));
+            let fail_h = if matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            ) {
+                self.layout.scale(44)
+            } else {
+                0
+            };
+            let p_h = (self.layout.scale(172) + fail_h)
+                .min((height - fp_top - self.layout.scale(16)).max(150));
+            let anchor_r =
+                if self.layout.toolbar_dns_btn_rect.right > self.layout.toolbar_dns_btn_rect.left {
+                    self.layout.toolbar_dns_btn_rect.right
+                } else {
+                    width - self.layout.scale(12)
+                };
+            let p_left = (anchor_r - p_w).max(self.layout.scale(12));
+            RECT {
+                left: p_left,
+                top: fp_top,
+                right: p_left + p_w,
+                bottom: fp_top + p_h,
+            }
+        } else {
+            RECT::default()
+        };
+        self.layout.dns_popup_close_rect = RECT::default();
+        self.layout.dns_popup_toggle_rect = RECT::default();
+        self.layout.dns_popup_retry_rect = RECT::default();
+        self.layout.dns_popup_switch_system_rect = RECT::default();
+        self.layout.dns_popup_settings_link_rect = RECT::default();
+        if self.dns_popup_open {
+            let pr = self.layout.dns_popup_rect;
+            let hdr_h = self.layout.scale(42);
+            let close_sz = self.layout.scale(26);
+            self.layout.dns_popup_close_rect = RECT {
+                left: pr.right - self.layout.scale(10) - close_sz,
+                top: pr.top + (hdr_h - close_sz) / 2,
+                right: pr.right - self.layout.scale(10),
+                bottom: pr.top + (hdr_h - close_sz) / 2 + close_sz,
+            };
+            let sw_w = self.layout.scale(46);
+            let sw_h = self.layout.scale(26);
+            let card_top = pr.top + hdr_h + self.layout.scale(6);
+            self.layout.dns_popup_toggle_rect = RECT {
+                left: pr.right - self.layout.scale(16) - sw_w,
+                top: card_top + self.layout.scale(14),
+                right: pr.right - self.layout.scale(16),
+                bottom: card_top + self.layout.scale(14) + sw_h,
+            };
+            if matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            ) {
+                let by = card_top + self.layout.scale(70);
+                let bw1 = self.layout.scale(92);
+                let bw2 = self.layout.scale(164);
+                let bh = self.layout.scale(28);
+                self.layout.dns_popup_retry_rect = RECT {
+                    left: pr.left + self.layout.scale(14),
+                    top: by,
+                    right: pr.left + self.layout.scale(14) + bw1,
+                    bottom: by + bh,
+                };
+                self.layout.dns_popup_switch_system_rect = RECT {
+                    left: self.layout.dns_popup_retry_rect.right + self.layout.scale(8),
+                    top: by,
+                    right: self.layout.dns_popup_retry_rect.right + self.layout.scale(8) + bw2,
+                    bottom: by + bh,
+                };
+            }
+            let link_h = self.layout.scale(28);
+            self.layout.dns_popup_settings_link_rect = RECT {
+                left: pr.left + self.layout.scale(14),
+                top: pr.bottom - self.layout.scale(10) - link_h,
+                right: pr.right - self.layout.scale(14),
+                bottom: pr.bottom - self.layout.scale(10),
+            };
+        }
         self.layout.memory_panel_row_rects.clear();
         self.layout.memory_panel_close_rect = RECT::default();
         if self.memory_panel_open {
@@ -2944,8 +3074,20 @@ impl BrowserApp {
         } else {
             self.layout.browser_menu_btn_rect.left
         };
-        let pill_right =
-            (pill_anchor_left - self.layout.scale(10)).max(nav_x + self.layout.scale(76));
+        let dns_btn_w = if width < self.layout.scale(520) {
+            self.layout.scale(54)
+        } else {
+            self.layout.scale(78)
+        };
+        let dns_right = pill_anchor_left - self.layout.scale(6);
+        self.layout.toolbar_dns_btn_rect = RECT {
+            left: (dns_right - dns_btn_w).max(nav_x + self.layout.scale(84)),
+            top: btn_y,
+            right: dns_right,
+            bottom: btn_y + btn_size,
+        };
+        let pill_right = (self.layout.toolbar_dns_btn_rect.left - self.layout.scale(8))
+            .max(nav_x + self.layout.scale(76));
         self.layout.address_pill_rect = RECT {
             left: nav_x,
             top: pill_y,
@@ -4186,26 +4328,52 @@ impl BrowserApp {
                 self.layout.st_about_open_update_rect = RECT::default();
             }
 
+            self.layout.st_network_dns_system_rect = RECT::default();
+            self.layout.st_network_dns_cloudflare_rect = RECT::default();
+            self.layout.st_network_dns_retry_rect = RECT::default();
+            self.layout.st_network_dns_switch_system_rect = RECT::default();
             if effective_extra == Some(7) {
-                let ny = list_top - scroll + self.settings_content_slide_px() + sec_h;
-                let btn_w = self.layout.scale(196);
-                let btn_h = self.layout.scale(30);
-                self.layout.st_network_vpn_btn_rect = RECT {
-                    left: mp.right - btn_w - self.layout.scale(8),
-                    top: ny + (row_h - btn_h) / 2,
-                    right: mp.right - self.layout.scale(8),
-                    bottom: ny + (row_h - btn_h) / 2 + btn_h,
+                let ny = list_top - scroll
+                    + self.settings_content_slide_px()
+                    + self.layout.scale(8)
+                    + sec_h;
+                let opt_h = self.layout.scale(56);
+                self.layout.st_network_dns_system_rect = RECT {
+                    left: mp.left,
+                    top: ny,
+                    right: mp.right,
+                    bottom: ny + opt_h,
                 };
-                let ny2 = ny + row_h + row_gap;
-                self.layout.st_network_dns_btn_rect = RECT {
-                    left: mp.right - btn_w - self.layout.scale(8),
-                    top: ny2 + (row_h - btn_h) / 2,
-                    right: mp.right - self.layout.scale(8),
-                    bottom: ny2 + (row_h - btn_h) / 2 + btn_h,
+                let ny2 = ny + opt_h + self.layout.scale(8);
+                self.layout.st_network_dns_cloudflare_rect = RECT {
+                    left: mp.left,
+                    top: ny2,
+                    right: mp.right,
+                    bottom: ny2 + opt_h,
                 };
-            } else {
-                self.layout.st_network_vpn_btn_rect = RECT::default();
-                self.layout.st_network_dns_btn_rect = RECT::default();
+                if matches!(
+                    self.dns_manager.status,
+                    crate::dns::DnsRuntimeStatus::Failed { .. }
+                ) {
+                    let by = ny2 + opt_h + self.layout.scale(10);
+                    let bw1 = self.layout.scale(96);
+                    let bw2 = self.layout.scale(172);
+                    let bh = self.layout.scale(30);
+                    self.layout.st_network_dns_retry_rect = RECT {
+                        left: mp.left,
+                        top: by,
+                        right: mp.left + bw1,
+                        bottom: by + bh,
+                    };
+                    self.layout.st_network_dns_switch_system_rect = RECT {
+                        left: self.layout.st_network_dns_retry_rect.right + self.layout.scale(8),
+                        top: by,
+                        right: self.layout.st_network_dns_retry_rect.right
+                            + self.layout.scale(8)
+                            + bw2,
+                        bottom: by + bh,
+                    };
+                }
             }
 
             if searching && !show_appearance && !show_startup && !show_engine && !show_download {
@@ -4414,12 +4582,38 @@ impl BrowserApp {
             .min((card_w - self.layout.scale(32)).max(110));
         let retry_btn_h = self.layout.scale(34);
         let retry_btn_top = self.layout.nt_card_rect.bottom - self.layout.scale(54);
-        self.layout.error_retry_btn_rect = RECT {
-            left: center_x - retry_btn_w / 2,
-            top: retry_btn_top,
-            right: center_x + retry_btn_w / 2,
-            bottom: retry_btn_top + retry_btn_h,
-        };
+        if matches!(
+            self.dns_manager.status,
+            crate::dns::DnsRuntimeStatus::Failed { .. }
+        ) {
+            let sys_w = self
+                .layout
+                .scale(184)
+                .min((card_w - self.layout.scale(32)).max(130));
+            let gap = self.layout.scale(10);
+            let total_w = retry_btn_w + gap + sys_w;
+            let start_x = center_x - total_w / 2;
+            self.layout.error_retry_btn_rect = RECT {
+                left: start_x,
+                top: retry_btn_top,
+                right: start_x + retry_btn_w,
+                bottom: retry_btn_top + retry_btn_h,
+            };
+            self.layout.error_dns_system_btn_rect = RECT {
+                left: self.layout.error_retry_btn_rect.right + gap,
+                top: retry_btn_top,
+                right: self.layout.error_retry_btn_rect.right + gap + sys_w,
+                bottom: retry_btn_top + retry_btn_h,
+            };
+        } else {
+            self.layout.error_retry_btn_rect = RECT {
+                left: center_x - retry_btn_w / 2,
+                top: retry_btn_top,
+                right: center_x + retry_btn_w / 2,
+                bottom: retry_btn_top + retry_btn_h,
+            };
+            self.layout.error_dns_system_btn_rect = RECT::default();
+        }
 
         // Position native EDIT controls and WebView2 controller
         unsafe {
@@ -4876,14 +5070,21 @@ impl BrowserApp {
         match action {
             NavigationAction::BlankNewTab => {
                 self.cancel_nav_stall_timeout();
+                let active_id = self.tabs.active_tab_id();
+                let will_have_any_urls = self.any_tab_has_url_in_any_workspace_except(active_id);
+                let release_env = !self.webview_host.reuse_environment() || !will_have_any_urls;
                 // Park/close active WebView2 controller and return tab to blank state.
-                // Release the environment whenever no loaded page remains active.
-                self.webview_host.close_all_retained_controllers();
-                self.webview_host.close_active_controller(true);
-                self.telemetry.log_event(
-                    "webview_references_released",
-                    "\"reason\":\"returned_to_blank_tab\"",
-                );
+                // Release the environment only when no loaded page remains anywhere in the window.
+                if release_env {
+                    self.webview_host.close_all_retained_controllers();
+                }
+                self.webview_host.close_active_controller(release_env);
+                if release_env {
+                    self.telemetry.log_event(
+                        "webview_references_released",
+                        "\"reason\":\"returned_to_blank_tab\"",
+                    );
+                }
                 let active = self.tabs.active_tab_mut();
                 active.committed_url = None;
                 active.pending_url = None;
@@ -4906,8 +5107,13 @@ impl BrowserApp {
             }
             NavigationAction::RejectedScheme(scheme) => {
                 self.cancel_nav_stall_timeout();
-                self.webview_host.close_all_retained_controllers();
-                self.webview_host.close_active_controller(true);
+                let active_id = self.tabs.active_tab_id();
+                let will_have_any_urls = self.any_tab_has_url_in_any_workspace_except(active_id);
+                let release_env = !self.webview_host.reuse_environment() || !will_have_any_urls;
+                if release_env {
+                    self.webview_host.close_all_retained_controllers();
+                }
+                self.webview_host.close_active_controller(release_env);
                 self.tabs.active_tab_mut().set_error(format!(
                     "Blocked unsafe or unsupported URI scheme '{scheme}:'. Only HTTP and HTTPS addresses or search queries are permitted."
                 ));
@@ -7143,7 +7349,7 @@ impl BrowserApp {
                 6usize,
                 "keyboard shortcuts hotkeys navigation tabs full screen print",
             ),
-            (7usize, "network vpn dns windows settings"),
+            (7usize, "network proxy gateway browser proxy dns"),
         ];
         extras
             .into_iter()
@@ -9566,6 +9772,11 @@ impl BrowserApp {
     }
 
     pub fn retry_active_tab(&mut self) {
+        if self.dns_manager.mode == crate::settings::DnsMode::Cloudflare {
+            self.dns_manager.clear_error_and_cache_for_retry();
+            self.recompute_layout();
+            self.sync_library_panel_popup();
+        }
         if let Some(url) = self.tabs.active_tab().target_url().map(str::to_string) {
             self.tabs
                 .active_tab_mut()
@@ -9596,13 +9807,28 @@ impl BrowserApp {
         let attempted_url = self.tabs.active_tab().target_url().map(str::to_string);
         self.webview_host.close_active_controller(false);
         self.tabs.bump_epoch();
-        self.tabs.active_tab_mut().set_error_for_url(
-            attempted_url.clone(),
+        self.dns_manager.sync_from_shared();
+        let err_msg = if let crate::dns::DnsRuntimeStatus::Failed {
+            ref host,
+            ref reason,
+        } = self.dns_manager.status
+        {
+            format!(
+                "Secure DNS lookup failed for {host}: {reason} (Cloudflare DoH did not fall back to plaintext DNS). Use Retry or Switch to System DNS."
+            )
+        } else {
             format!(
                 "Navigation timed out waiting for {}. Check your connection, switch search providers in Settings, or click Retry.",
                 attempted_url.as_deref().unwrap_or("the page")
-            ),
-        );
+            )
+        };
+        self.tabs
+            .active_tab_mut()
+            .set_error_for_url(attempted_url.clone(), err_msg);
+        if self.dns_popup_open {
+            self.recompute_layout();
+            self.sync_library_panel_popup();
+        }
         self.telemetry.log_event(
             "navigation_timed_out",
             &format!(
@@ -9664,11 +9890,26 @@ impl BrowserApp {
             .any(|t| t.committed_url.is_some() || t.pending_url.is_some())
     }
 
-    fn any_tab_has_url_except(&self, excluded_id: TabId) -> bool {
+    fn any_other_workspace_has_url(&self) -> bool {
+        self.workspaces.iter().enumerate().any(|(idx, ws)| {
+            idx != self.active_workspace_idx
+                && ws
+                    .tabs
+                    .iter()
+                    .any(|t| t.committed_url.is_some() || t.pending_url.is_some())
+        })
+    }
+
+    fn any_tab_has_url_in_any_workspace(&self) -> bool {
+        self.any_tab_has_url() || self.any_other_workspace_has_url()
+    }
+
+    fn any_tab_has_url_in_any_workspace_except(&self, excluded_id: TabId) -> bool {
         self.tabs
             .tabs()
             .iter()
             .any(|t| t.id != excluded_id && (t.committed_url.is_some() || t.pending_url.is_some()))
+            || self.any_other_workspace_has_url()
     }
 
     /// Parks the currently active tab if it has a live controller, or retains it hidden if `keep_awake` is set.
@@ -9817,7 +10058,8 @@ impl BrowserApp {
                 });
             }
         } else {
-            let release_env = !self.webview_host.reuse_environment() || !self.any_tab_has_url();
+            let release_env =
+                !self.webview_host.reuse_environment() || !self.any_tab_has_url_in_any_workspace();
             self.webview_host.close_active_controller(release_env);
             if release_env {
                 self.telemetry.log_event(
@@ -9833,9 +10075,10 @@ impl BrowserApp {
         if self.check_or_prompt_download_lifecycle_guard(PendingDownloadGuardAction::CreateNewTab) {
             return;
         }
-        // Keep WebView2 environment & session anchor alive while at least one web tab remains in the strip.
+        // Keep WebView2 environment & session anchor alive while at least one web tab remains in the window.
         let prev_positions = self.snapshot_tab_positions();
-        let release_env = !self.webview_host.reuse_environment() || !self.any_tab_has_url();
+        let release_env =
+            !self.webview_host.reuse_environment() || !self.any_tab_has_url_in_any_workspace();
         self.park_outgoing_active_tab(release_env);
         if release_env {
             self.telemetry.log_event(
@@ -9896,7 +10139,8 @@ impl BrowserApp {
         )) {
             return;
         }
-        let release_env = !self.webview_host.reuse_environment() || !self.any_tab_has_url();
+        let release_env =
+            !self.webview_host.reuse_environment() || !self.any_tab_has_url_in_any_workspace();
         self.park_outgoing_active_tab(release_env);
         if self.tabs.select_index(index) {
             self.hide_address_suggestions();
@@ -9920,7 +10164,7 @@ impl BrowserApp {
         {
             return;
         }
-        let will_have_any_urls = self.any_tab_has_url_except(closing_id);
+        let will_have_any_urls = self.any_tab_has_url_in_any_workspace_except(closing_id);
 
         if closing_active {
             self.cancel_pending_scroll_restore("closing_active_tab");
@@ -9969,7 +10213,7 @@ impl BrowserApp {
         }
 
         // If the final live page just closed and all remaining tabs are blank, release WebView2 environment references
-        if !self.any_tab_has_url() {
+        if !self.any_tab_has_url_in_any_workspace() {
             self.webview_host.close_all_retained_controllers();
             self.webview_host.close_active_controller(true);
             self.telemetry.log_event(
@@ -10110,6 +10354,17 @@ impl BrowserApp {
                         sink,
                         &self.telemetry,
                     ) {
+                        if self.dns_env_retry_pending.is_some()
+                            && (err.to_ascii_uppercase().contains("8007139F")
+                                || err.to_ascii_lowercase().contains("already running")
+                                || err.to_ascii_lowercase().contains("state"))
+                        {
+                            unsafe {
+                                let _ = SetTimer(Some(self.hwnd), TIMER_DNS_ENV_RETRY, 140, None);
+                            }
+                            return;
+                        }
+                        self.dns_env_retry_pending = None;
                         if let Some(tid) = failed_tab {
                             if let Some(tab) = self.tabs.get_tab_mut(tid) {
                                 tab.set_error(err);
@@ -10129,6 +10384,7 @@ impl BrowserApp {
                     let active_epoch = self.tabs.current_epoch();
                     match result {
                         Ok(controller) => {
+                            self.dns_env_retry_pending = None;
                             let sink = self.event_sink();
                             if let Err(err) = self.webview_host.attach_created_controller(
                                 tab_id,
@@ -10155,6 +10411,14 @@ impl BrowserApp {
                                     self.telemetry.nav_elapsed_ms()
                                 ),
                             );
+                            if self.dns_env_retry_pending.is_some() {
+                                self.webview_host.release_all_controllers_and_environment();
+                                unsafe {
+                                    let _ =
+                                        SetTimer(Some(self.hwnd), TIMER_DNS_ENV_RETRY, 250, None);
+                                }
+                                return;
+                            }
                             if tab_id == active_id && epoch == active_epoch {
                                 self.tabs.active_tab_mut().set_error(err);
                                 self.sync_controls_with_active_tab(false);
@@ -10345,10 +10609,18 @@ impl BrowserApp {
                                 TabVisualState::BlankNewTab
                             };
                         } else {
-                            let err_msg = format_web_error_message(
-                                web_error_status,
-                                attempted_url.as_deref(),
-                            );
+                            self.dns_manager.sync_from_shared();
+                            let err_msg = if let crate::dns::DnsRuntimeStatus::Failed {
+                                ref host,
+                                ref reason,
+                            } = self.dns_manager.status
+                            {
+                                format!(
+                                    "Secure DNS lookup failed for {host}: {reason} (Cloudflare DoH did not fall back to plaintext DNS). Use Retry or Switch to System DNS."
+                                )
+                            } else {
+                                format_web_error_message(web_error_status, attempted_url.as_deref())
+                            };
                             tab.set_error_for_url(attempted_url.clone(), err_msg);
                         }
                         self.can_go_back = tab.can_go_back();
@@ -11205,6 +11477,23 @@ impl BrowserApp {
     }
 
     fn hit_test(&self, pt: POINT) -> HitTarget {
+        if self.dns_popup_open {
+            if pt_in_rect(self.layout.dns_popup_close_rect, pt) {
+                return HitTarget::DnsPopupCloseButton;
+            }
+            if pt_in_rect(self.layout.dns_popup_toggle_rect, pt) {
+                return HitTarget::DnsPopupToggleButton;
+            }
+            if pt_in_rect(self.layout.dns_popup_retry_rect, pt) {
+                return HitTarget::DnsPopupRetryButton;
+            }
+            if pt_in_rect(self.layout.dns_popup_switch_system_rect, pt) {
+                return HitTarget::DnsPopupSwitchSystemButton;
+            }
+            if pt_in_rect(self.layout.dns_popup_settings_link_rect, pt) {
+                return HitTarget::DnsPopupSettingsLink;
+            }
+        }
         if self.memory_panel_open {
             if pt_in_rect(self.layout.memory_panel_close_rect, pt) {
                 return HitTarget::MemoryPanelCloseButton;
@@ -11279,6 +11568,9 @@ impl BrowserApp {
         }
         if self.download_unread_completed > 0 && pt_in_rect(self.layout.toolbar_dl_badge_rect, pt) {
             return HitTarget::ToolbarDownloadBadge;
+        }
+        if pt_in_rect(self.layout.toolbar_dns_btn_rect, pt) {
+            return HitTarget::ToolbarDnsButton;
         }
         if pt_in_rect(self.layout.browser_menu_btn_rect, pt) {
             return HitTarget::BrowserMenuToggleButton;
@@ -11558,11 +11850,17 @@ impl BrowserApp {
                     return HitTarget::SettingsRemoveCustomEngineButton(ei);
                 }
             }
-            if pt_in_rect(self.layout.st_network_vpn_btn_rect, pt) {
-                return HitTarget::SettingsNetworkVpnButton;
+            if pt_in_rect(self.layout.st_network_dns_system_rect, pt) {
+                return HitTarget::SettingsDnsSystemButton;
             }
-            if pt_in_rect(self.layout.st_network_dns_btn_rect, pt) {
-                return HitTarget::SettingsNetworkDnsButton;
+            if pt_in_rect(self.layout.st_network_dns_cloudflare_rect, pt) {
+                return HitTarget::SettingsDnsCloudflareButton;
+            }
+            if pt_in_rect(self.layout.st_network_dns_retry_rect, pt) {
+                return HitTarget::SettingsDnsRetryButton;
+            }
+            if pt_in_rect(self.layout.st_network_dns_switch_system_rect, pt) {
+                return HitTarget::SettingsDnsSwitchSystemButton;
             }
         }
         if self.settings.effective().show_bookmarks_bar && !self.is_fullscreen {
@@ -11599,9 +11897,17 @@ impl BrowserApp {
             self.tabs.active_tab().visual_state,
             TabVisualState::Error(_)
         ) && self.tabs.active_tab().target_url().is_some()
-            && pt_in_rect(self.layout.error_retry_btn_rect, pt)
         {
-            return HitTarget::ErrorRetryButton;
+            if pt_in_rect(self.layout.error_retry_btn_rect, pt) {
+                return HitTarget::ErrorRetryButton;
+            }
+            if matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            ) && pt_in_rect(self.layout.error_dns_system_btn_rect, pt)
+            {
+                return HitTarget::ErrorSwitchSystemDnsButton;
+            }
         } else if self.tabs.active_tab().is_parked
             && !self
                 .webview_host
@@ -12093,7 +12399,8 @@ impl BrowserApp {
             return;
         }
         let release_env = !self.webview_host.reuse_environment()
-            || (!self.any_tab_has_url() && self.webview_host.retained_controller_count() == 0);
+            || (!self.any_tab_has_url_in_any_workspace()
+                && self.webview_host.retained_controller_count() == 0);
         self.park_outgoing_active_tab(release_env);
         self.sync_active_workspace_record();
         self.active_workspace_idx = target_idx;
@@ -12131,7 +12438,8 @@ impl BrowserApp {
             clean.chars().take(28).collect()
         };
         let release_env = !self.webview_host.reuse_environment()
-            || (!self.any_tab_has_url() && self.webview_host.retained_controller_count() == 0);
+            || (!self.any_tab_has_url_in_any_workspace()
+                && self.webview_host.retained_controller_count() == 0);
         self.park_outgoing_active_tab(release_env);
         self.sync_active_workspace_record();
         let id = self.next_workspace_id;
@@ -12227,7 +12535,7 @@ impl BrowserApp {
                 && self.webview_host.has_retained_controller(tab_id)
             {
                 let release_env = !self.webview_host.reuse_environment()
-                    || (!self.any_tab_has_url()
+                    || (!self.any_tab_has_url_in_any_workspace()
                         && self.webview_host.retained_controller_count() <= 1);
                 if let Some((src, title)) = self.webview_host.park_retained_tab(tab_id, release_env)
                     && let Some(tab) = self.tabs.get_tab_mut(tab_id)
@@ -12351,6 +12659,37 @@ impl BrowserApp {
                     self.recompute_layout();
                     self.sync_library_panel_popup();
                 }
+                HitTarget::ToolbarDnsButton => {
+                    self.toggle_dns_popup();
+                }
+                HitTarget::DnsPopupCloseButton => {
+                    self.close_dns_popup();
+                }
+                HitTarget::DnsPopupToggleButton => {
+                    let next = if self.dns_manager.mode == crate::settings::DnsMode::Cloudflare {
+                        crate::settings::DnsMode::System
+                    } else {
+                        crate::settings::DnsMode::Cloudflare
+                    };
+                    self.set_dns_mode(next);
+                }
+                HitTarget::SettingsDnsSystemButton
+                | HitTarget::DnsPopupSwitchSystemButton
+                | HitTarget::SettingsDnsSwitchSystemButton
+                | HitTarget::ErrorSwitchSystemDnsButton => {
+                    self.set_dns_mode(crate::settings::DnsMode::System);
+                }
+                HitTarget::SettingsDnsCloudflareButton => {
+                    self.set_dns_mode(crate::settings::DnsMode::Cloudflare);
+                }
+                HitTarget::DnsPopupRetryButton | HitTarget::SettingsDnsRetryButton => {
+                    self.retry_dns_lookup();
+                }
+                HitTarget::DnsPopupSettingsLink => {
+                    self.close_dns_popup();
+                    self.settings_selected_category = 7;
+                    self.open_settings_panel();
+                }
                 HitTarget::TabGroupChip(gid) => {
                     if self.tabs.toggle_group_collapsed(gid).is_some() {
                         self.schedule_session_save();
@@ -12394,6 +12733,7 @@ impl BrowserApp {
                     self.activate_current_tab();
                 }
                 HitTarget::ErrorRetryButton => {
+                    self.dns_manager.clear_error_and_cache_for_retry();
                     self.retry_active_tab();
                 }
                 HitTarget::FindInputPill => unsafe {
@@ -12680,12 +13020,6 @@ impl BrowserApp {
                 HitTarget::SettingsRemoveCustomEngineButton(idx) => {
                     self.remove_custom_search_engine(idx);
                 }
-                HitTarget::SettingsNetworkVpnButton => {
-                    self.open_windows_settings_uri("ms-settings:network-vpn");
-                }
-                HitTarget::SettingsNetworkDnsButton => {
-                    self.open_windows_settings_uri("ms-settings:network-status");
-                }
                 _ => {}
             }
         }
@@ -12761,7 +13095,18 @@ impl BrowserApp {
             | HitTarget::SettingsPrivacyResetPermsButton
             | HitTarget::SettingsDefaultBrowserButton
             | HitTarget::SettingsCheckUpdatesButton
-            | HitTarget::SettingsOpenUpdateUrlButton => true,
+            | HitTarget::SettingsOpenUpdateUrlButton
+            | HitTarget::ToolbarDnsButton
+            | HitTarget::DnsPopupCloseButton
+            | HitTarget::DnsPopupToggleButton
+            | HitTarget::DnsPopupRetryButton
+            | HitTarget::DnsPopupSwitchSystemButton
+            | HitTarget::DnsPopupSettingsLink
+            | HitTarget::SettingsDnsSystemButton
+            | HitTarget::SettingsDnsCloudflareButton
+            | HitTarget::SettingsDnsRetryButton
+            | HitTarget::SettingsDnsSwitchSystemButton
+            | HitTarget::ErrorSwitchSystemDnsButton => true,
             HitTarget::TabOverflowPrevButton => {
                 self.layout.tab_strip_overflowing && self.tab_strip_scroll_offset > 0
             }
@@ -13400,6 +13745,31 @@ impl BrowserApp {
                 if !self.update_bg_started && self.settings.effective().auto_update_enabled {
                     self.update_bg_started = true;
                     self.start_manual_update_check();
+                }
+            }
+            TIMER_DNS_ENV_RETRY => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_DNS_ENV_RETRY);
+                }
+                if let Some((tab_id, _epoch, url, attempts)) = self.dns_env_retry_pending.take()
+                    && self.tabs.active_tab_id() == tab_id
+                    && attempts < 25
+                {
+                    self.dns_env_retry_pending = Some((tab_id, 0, url.clone(), attempts + 1));
+                    let sink = self.event_sink();
+                    let new_epoch = self.tabs.bump_epoch();
+                    if let Err(err) = self.webview_host.navigate_or_create(
+                        self.hwnd,
+                        self.layout.content_rect,
+                        tab_id,
+                        new_epoch,
+                        url,
+                        sink,
+                        &self.telemetry,
+                    ) {
+                        self.tabs.active_tab_mut().set_error(err);
+                        self.sync_controls_with_active_tab(false);
+                    }
                 }
             }
             _ => {}
@@ -18841,6 +19211,87 @@ impl BrowserApp {
             );
         }
 
+        // Secure DNS toolbar button beside the address bar
+        {
+            let dx_rc = self.layout.toolbar_dns_btn_rect;
+            let dx_hov = self.hover_target == HitTarget::ToolbarDnsButton;
+            let dx_prs = self.pressed_target == HitTarget::ToolbarDnsButton;
+            let is_active = matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Active
+            );
+            let is_enabling = matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Enabling
+            );
+            let is_fail = matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            );
+            let dx_bg = if dx_prs {
+                pal.bg_btn_pressed
+            } else if dx_hov {
+                pal.bg_btn_hover
+            } else if is_active {
+                pal.accent_subtle
+            } else if is_fail {
+                COLORREF(0x002B223C)
+            } else {
+                pal.bg_card
+            };
+            let dx_border = if is_fail {
+                COLORREF(0x006E6BF0)
+            } else if is_active || is_enabling || self.dns_popup_open {
+                pal.accent
+            } else {
+                pal.border_subtle
+            };
+            draw_round_box(hdc, dx_rc, self.layout.scale(8), dx_bg, dx_border);
+            let dot_sz = self.layout.scale(8);
+            let dot_x = dx_rc.left + self.layout.scale(10);
+            let dot_y = dx_rc.top + (dx_rc.bottom - dx_rc.top - dot_sz) / 2;
+            let dot_color = if is_active {
+                COLORREF(0x007CD992)
+            } else if is_fail {
+                COLORREF(0x006E6BF0)
+            } else if is_enabling {
+                pal.accent
+            } else {
+                pal.text_secondary
+            };
+            unsafe {
+                let br = CreateSolidBrush(dot_color);
+                let pen = CreatePen(PS_SOLID, 1, dot_color);
+                let old_b = SelectObject(hdc, HGDIOBJ(br.0));
+                let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+                let _ = Ellipse(hdc, dot_x, dot_y, dot_x + dot_sz, dot_y + dot_sz);
+                SelectObject(hdc, old_p);
+                SelectObject(hdc, old_b);
+                let _ = DeleteObject(HGDIOBJ(pen.0));
+                let _ = DeleteObject(HGDIOBJ(br.0));
+            }
+            let mut lbl_rc = RECT {
+                left: dot_x + dot_sz + self.layout.scale(6),
+                top: dx_rc.top,
+                right: dx_rc.right - self.layout.scale(6),
+                bottom: dx_rc.bottom,
+            };
+            let lbl = if is_fail { "DNS !" } else { "DNS" };
+            let lbl_col = if is_active || is_fail {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            };
+            draw_text_line(
+                hdc,
+                lbl,
+                &mut lbl_rc,
+                self.fonts.small_font,
+                lbl_col,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+
         // Single consolidated Browser Menu button matching Back/Forward/Reload styling
         let menu_hovered = self.hover_target == HitTarget::BrowserMenuToggleButton;
         let menu_pressed = self.pressed_target == HitTarget::BrowserMenuToggleButton;
@@ -22185,142 +22636,153 @@ impl BrowserApp {
             let scroll = self
                 .settings_scroll_offset
                 .clamp(0, self.layout.st_max_scroll);
-            let sec_h = self.layout.scale(28);
-            let row_h = self.layout.scale(68);
-            let row_gap = self.layout.scale(10);
-            let ny = list_top - scroll + self.settings_content_slide_px();
-            draw_section_hdr("Network & system settings", ny);
-            let vpn_btn = self.layout.st_network_vpn_btn_rect;
-            let dns_btn = self.layout.st_network_dns_btn_rect;
-            let r1 = RECT {
-                left: mp.left,
-                top: ny + sec_h,
-                right: mp.right,
-                bottom: ny + sec_h + row_h,
-            };
+            let ny = list_top - scroll + self.settings_content_slide_px() + self.layout.scale(8);
+            draw_section_hdr("Secure DNS", ny);
+            let r_sys = self.layout.st_network_dns_system_rect;
+            let r_cf = self.layout.st_network_dns_cloudflare_rect;
+            let is_sys = self.dns_manager.mode == crate::settings::DnsMode::System;
             draw_row_chrome(
-                r1,
-                false,
-                self.hover_target == HitTarget::SettingsNetworkVpnButton,
+                r_sys,
+                is_sys,
+                self.hover_target == HitTarget::SettingsDnsSystemButton,
             );
-            let mut l1 = RECT {
-                left: r1.left + self.layout.scale(12),
-                top: r1.top + self.layout.scale(10),
-                right: vpn_btn.left - self.layout.scale(8),
-                bottom: r1.top + self.layout.scale(32),
+            let mut ls1 = RECT {
+                left: r_sys.left + self.layout.scale(14),
+                top: r_sys.top + self.layout.scale(8),
+                right: r_sys.right - self.layout.scale(14),
+                bottom: r_sys.top + self.layout.scale(28),
             };
             draw_text_line(
                 hdc,
-                "Windows VPN settings",
-                &mut l1,
+                if is_sys {
+                    "● System DNS"
+                } else {
+                    "○ System DNS"
+                },
+                &mut ls1,
                 self.fonts.ui_bold_font,
                 pal.text_primary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            let mut d1 = RECT {
-                left: r1.left + self.layout.scale(12),
-                top: r1.top + self.layout.scale(32),
-                right: vpn_btn.left - self.layout.scale(8),
-                bottom: r1.top + self.layout.scale(54),
+            let mut ds1 = RECT {
+                left: r_sys.left + self.layout.scale(14),
+                top: r_sys.top + self.layout.scale(28),
+                right: r_sys.right - self.layout.scale(14),
+                bottom: r_sys.bottom - self.layout.scale(6),
             };
             draw_text_line(
                 hdc,
-                "Opens Windows VPN settings (KitBrowser does not collect VPN credentials).",
-                &mut d1,
+                "Uses Windows default DNS settings.",
+                &mut ds1,
                 self.fonts.small_font,
                 pal.text_secondary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            let vpn_hov = self.hover_target == HitTarget::SettingsNetworkVpnButton;
-            draw_round_box(
-                hdc,
-                vpn_btn,
-                self.layout.scale(7),
-                if vpn_hov {
-                    pal.bg_btn_hover
-                } else {
-                    pal.bg_tab_idle
-                },
-                if vpn_hov {
-                    pal.accent
-                } else {
-                    pal.border_subtle
-                },
-            );
-            let mut vt = vpn_btn;
-            draw_text_line(
-                hdc,
-                "Open Windows VPN settings",
-                &mut vt,
-                self.fonts.small_font,
-                pal.text_primary,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
 
-            let r2 = RECT {
-                left: mp.left,
-                top: r1.bottom + row_gap,
-                right: mp.right,
-                bottom: r1.bottom + row_gap + row_h,
-            };
+            let is_cf = self.dns_manager.mode == crate::settings::DnsMode::Cloudflare;
             draw_row_chrome(
-                r2,
-                false,
-                self.hover_target == HitTarget::SettingsNetworkDnsButton,
+                r_cf,
+                is_cf,
+                self.hover_target == HitTarget::SettingsDnsCloudflareButton,
             );
-            let mut l2 = RECT {
-                left: r2.left + self.layout.scale(12),
-                top: r2.top + self.layout.scale(10),
-                right: dns_btn.left - self.layout.scale(8),
-                bottom: r2.top + self.layout.scale(32),
+            let mut lc1 = RECT {
+                left: r_cf.left + self.layout.scale(14),
+                top: r_cf.top + self.layout.scale(8),
+                right: r_cf.right - self.layout.scale(14),
+                bottom: r_cf.top + self.layout.scale(28),
+            };
+            let cf_hdr = match &self.dns_manager.status {
+                crate::dns::DnsRuntimeStatus::Active => "● Cloudflare (1.1.1.1) · Active",
+                crate::dns::DnsRuntimeStatus::Failed { .. } => {
+                    "● Cloudflare (1.1.1.1) · Lookup failed"
+                }
+                crate::dns::DnsRuntimeStatus::Enabling => "● Cloudflare (1.1.1.1)",
+                crate::dns::DnsRuntimeStatus::System => "○ Cloudflare (1.1.1.1)",
             };
             draw_text_line(
                 hdc,
-                "Windows DNS settings",
-                &mut l2,
+                cf_hdr,
+                &mut lc1,
                 self.fonts.ui_bold_font,
                 pal.text_primary,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            let mut d2 = RECT {
-                left: r2.left + self.layout.scale(12),
-                top: r2.top + self.layout.scale(32),
-                right: dns_btn.left - self.layout.scale(8),
-                bottom: r2.top + self.layout.scale(54),
+            let mut dc1 = RECT {
+                left: r_cf.left + self.layout.scale(14),
+                top: r_cf.top + self.layout.scale(28),
+                right: r_cf.right - self.layout.scale(14),
+                bottom: r_cf.bottom - self.layout.scale(6),
+            };
+            let cf_sub = if matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            ) {
+                self.dns_manager.status_detail()
+            } else {
+                "Encrypts browser DNS queries via https://cloudflare-dns.com/dns-query with direct website connections.".to_string()
             };
             draw_text_line(
                 hdc,
-                "Opens Windows network & DNS settings (browser-level encrypted DNS is deferred).",
-                &mut d2,
+                &cf_sub,
+                &mut dc1,
                 self.fonts.small_font,
-                pal.text_secondary,
+                if matches!(
+                    self.dns_manager.status,
+                    crate::dns::DnsRuntimeStatus::Failed { .. }
+                ) {
+                    COLORREF(0x008A88FF)
+                } else {
+                    pal.text_secondary
+                },
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
-            let dns_hov = self.hover_target == HitTarget::SettingsNetworkDnsButton;
-            draw_round_box(
-                hdc,
-                dns_btn,
-                self.layout.scale(7),
-                if dns_hov {
-                    pal.bg_btn_hover
-                } else {
-                    pal.bg_tab_idle
-                },
-                if dns_hov {
-                    pal.accent
-                } else {
-                    pal.border_subtle
-                },
-            );
-            let mut dt = dns_btn;
-            draw_text_line(
-                hdc,
-                "Open Windows DNS settings",
-                &mut dt,
-                self.fonts.small_font,
-                pal.text_primary,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
+            if matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            ) {
+                let r_btn = self.layout.st_network_dns_retry_rect;
+                let s_btn = self.layout.st_network_dns_switch_system_rect;
+                draw_round_box(
+                    hdc,
+                    r_btn,
+                    self.layout.scale(7),
+                    if self.hover_target == HitTarget::SettingsDnsRetryButton {
+                        pal.accent
+                    } else {
+                        pal.accent_subtle
+                    },
+                    pal.accent,
+                );
+                let mut rt = r_btn;
+                draw_text_line(
+                    hdc,
+                    "Retry",
+                    &mut rt,
+                    self.fonts.small_font,
+                    pal.text_primary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+                draw_round_box(
+                    hdc,
+                    s_btn,
+                    self.layout.scale(7),
+                    if self.hover_target == HitTarget::SettingsDnsSwitchSystemButton {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_tab_idle
+                    },
+                    pal.border_subtle,
+                );
+                let mut st = s_btn;
+                draw_text_line(
+                    hdc,
+                    "Switch to System DNS",
+                    &mut st,
+                    self.fonts.small_font,
+                    pal.text_primary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
         }
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(hdc, saved_scroll_dc);
@@ -23070,6 +23532,33 @@ impl BrowserApp {
                 pal.accent,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
+            if matches!(
+                self.dns_manager.status,
+                crate::dns::DnsRuntimeStatus::Failed { .. }
+            ) {
+                let s_rc = self.layout.error_dns_system_btn_rect;
+                let s_hov = self.hover_target == HitTarget::ErrorSwitchSystemDnsButton;
+                draw_round_box(
+                    hdc,
+                    s_rc,
+                    self.layout.scale(8),
+                    if s_hov {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_tab_idle
+                    },
+                    pal.border_subtle,
+                );
+                let mut st_rc = s_rc;
+                draw_text_line(
+                    hdc,
+                    "Switch to System DNS",
+                    &mut st_rc,
+                    self.fonts.ui_bold_font,
+                    pal.text_primary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
         }
     }
 }
@@ -24208,6 +24697,262 @@ impl BrowserApp {
                 self.tabs.tabs().len(),
                 self.tabs.retained_awake_count()
             ),
+        );
+    }
+
+    pub fn toggle_dns_popup(&mut self) {
+        if self.dns_popup_open {
+            self.close_dns_popup();
+            return;
+        }
+        self.close_browser_menu();
+        self.bookmarks_panel_open = false;
+        self.history_panel_open = false;
+        self.downloads_panel_open = false;
+        self.memory_panel_open = false;
+        self.tab_search_open = false;
+        self.dns_popup_open = true;
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn close_dns_popup(&mut self) {
+        if !self.dns_popup_open {
+            return;
+        }
+        self.dns_popup_open = false;
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn set_dns_mode(&mut self, mode: crate::settings::DnsMode) {
+        self.dns_manager.set_mode(mode);
+        let mut candidate = self.settings.effective();
+        candidate.dns_mode = mode;
+        let _ = self.apply_settings_candidate(
+            candidate,
+            &format!("Secure DNS set to {}.", mode.display_name()),
+            "set_dns_mode",
+        );
+        self.apply_dns_route_change();
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn retry_dns_lookup(&mut self) {
+        self.dns_manager.clear_error_and_cache_for_retry();
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+        if self.tabs.active_tab().target_url().is_some() {
+            self.retry_active_tab();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn apply_dns_route_change(&mut self) {
+        let args = self.dns_manager.additional_browser_arguments();
+        let reset = self.webview_host.set_dns_browser_args(args);
+        if reset && let Some(url) = self.tabs.active_tab().target_url().map(str::to_string) {
+            let tid = self.tabs.active_tab_id();
+            self.dns_env_retry_pending = Some((tid, 0, url.clone(), 0));
+            self.navigate_active_tab(url);
+        }
+    }
+
+    fn paint_dns_popup(&self, hdc: HDC) {
+        let pal = self.palette();
+        let pr = self.layout.dns_popup_rect;
+        if pr.right <= pr.left {
+            return;
+        }
+        let sw = self.icon_stroke_w();
+        draw_round_box(
+            hdc,
+            pr,
+            self.layout.scale(14),
+            pal.bg_card,
+            pal.border_subtle,
+        );
+        let hdr_h = self.layout.scale(42);
+        let mut title_rc = RECT {
+            left: pr.left + self.layout.scale(16),
+            top: pr.top,
+            right: self.layout.dns_popup_close_rect.left - self.layout.scale(8),
+            bottom: pr.top + hdr_h,
+        };
+        draw_text_line(
+            hdc,
+            "Secure DNS",
+            &mut title_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let close_rc = self.layout.dns_popup_close_rect;
+        let close_hov = self.hover_target == HitTarget::DnsPopupCloseButton;
+        if close_hov {
+            draw_round_box(
+                hdc,
+                close_rc,
+                self.layout.scale(6),
+                pal.bg_btn_hover,
+                pal.bg_btn_hover,
+            );
+        }
+        draw_icon_close(
+            hdc,
+            close_rc,
+            if close_hov {
+                pal.text_primary
+            } else {
+                pal.text_secondary
+            },
+            sw,
+        );
+
+        let card_top = pr.top + hdr_h + self.layout.scale(6);
+        let status_rc = RECT {
+            left: pr.left + self.layout.scale(14),
+            top: card_top,
+            right: pr.right - self.layout.scale(14),
+            bottom: card_top + self.layout.scale(62),
+        };
+        draw_round_box(
+            hdc,
+            status_rc,
+            self.layout.scale(10),
+            pal.bg_nav_bar,
+            pal.border_subtle,
+        );
+        let sw_rect = self.layout.dns_popup_toggle_rect;
+        let text_r = sw_rect.left - self.layout.scale(10);
+        let mut st_lbl = RECT {
+            left: status_rc.left + self.layout.scale(12),
+            top: status_rc.top + self.layout.scale(8),
+            right: text_r,
+            bottom: status_rc.top + self.layout.scale(30),
+        };
+        draw_text_line(
+            hdc,
+            self.dns_manager.status_title(),
+            &mut st_lbl,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mut st_sub = RECT {
+            left: status_rc.left + self.layout.scale(12),
+            top: status_rc.top + self.layout.scale(30),
+            right: text_r,
+            bottom: status_rc.top + self.layout.scale(52),
+        };
+        draw_text_line(
+            hdc,
+            &self.dns_manager.status_detail(),
+            &mut st_sub,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let is_on = self.dns_manager.mode == crate::settings::DnsMode::Cloudflare;
+        draw_round_box(
+            hdc,
+            sw_rect,
+            (sw_rect.bottom - sw_rect.top) / 2,
+            if is_on { pal.accent } else { pal.bg_tab_idle },
+            pal.border_subtle,
+        );
+        let kd = (sw_rect.bottom - sw_rect.top) - self.layout.scale(6);
+        let kx = if is_on {
+            sw_rect.right - kd - self.layout.scale(3)
+        } else {
+            sw_rect.left + self.layout.scale(3)
+        };
+        let ky = sw_rect.top + self.layout.scale(3);
+        unsafe {
+            let br = CreateSolidBrush(pal.text_primary);
+            let pen = CreatePen(PS_SOLID, 1, pal.text_primary);
+            let old_b = SelectObject(hdc, HGDIOBJ(br.0));
+            let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+            let _ = Ellipse(hdc, kx, ky, kx + kd, ky + kd);
+            SelectObject(hdc, old_p);
+            SelectObject(hdc, old_b);
+            let _ = DeleteObject(HGDIOBJ(pen.0));
+            let _ = DeleteObject(HGDIOBJ(br.0));
+        }
+
+        if matches!(
+            self.dns_manager.status,
+            crate::dns::DnsRuntimeStatus::Failed { .. }
+        ) {
+            let r_rc = self.layout.dns_popup_retry_rect;
+            let s_rc = self.layout.dns_popup_switch_system_rect;
+            draw_round_box(
+                hdc,
+                r_rc,
+                self.layout.scale(7),
+                pal.accent_subtle,
+                pal.accent,
+            );
+            let mut rt = r_rc;
+            draw_text_line(
+                hdc,
+                "Retry",
+                &mut rt,
+                self.fonts.small_font,
+                pal.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            draw_round_box(
+                hdc,
+                s_rc,
+                self.layout.scale(7),
+                pal.bg_tab_idle,
+                pal.border_subtle,
+            );
+            let mut st = s_rc;
+            draw_text_line(
+                hdc,
+                "Switch to System DNS",
+                &mut st,
+                self.fonts.small_font,
+                pal.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        let link_rc = self.layout.dns_popup_settings_link_rect;
+        let link_hov = self.hover_target == HitTarget::DnsPopupSettingsLink;
+        draw_round_box(
+            hdc,
+            link_rc,
+            self.layout.scale(7),
+            if link_hov {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_nav_bar
+            },
+            pal.border_subtle,
+        );
+        let mut lkt = link_rc;
+        draw_text_line(
+            hdc,
+            "Network settings",
+            &mut lkt,
+            self.fonts.small_font,
+            pal.text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
     }
 
@@ -26631,6 +27376,8 @@ impl BrowserApp {
             Some(self.layout.downloads_panel_rect)
         } else if self.memory_panel_open {
             Some(self.layout.memory_panel_rect)
+        } else if self.dns_popup_open {
+            Some(self.layout.dns_popup_rect)
         } else if self.tab_search_open {
             let width = (self.layout.client_rect.right - self.layout.client_rect.left).max(320);
             let height = (self.layout.client_rect.bottom - self.layout.client_rect.top).max(240);
@@ -26875,6 +27622,8 @@ extern "system" fn library_panel_wnd_proc(
                         app.paint_downloads_panel(mem_dc);
                     } else if app.memory_panel_open {
                         app.paint_memory_panel(mem_dc);
+                    } else if app.dns_popup_open {
+                        app.paint_dns_popup(mem_dc);
                     } else if app.tab_search_open {
                         app.paint_tab_search_panel(mem_dc, fp_rect);
                     }

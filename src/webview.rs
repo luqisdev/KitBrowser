@@ -40,8 +40,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2BytesReceivedChangedEventHandler, ICoreWebView2Controller, ICoreWebView2Deferral,
     ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2DownloadOperation,
     ICoreWebView2DownloadStartingEventArgs, ICoreWebView2DownloadStartingEventHandler,
-    ICoreWebView2Environment, ICoreWebView2Environment15, ICoreWebView2Find,
-    ICoreWebView2FindActiveMatchIndexChangedEventHandler,
+    ICoreWebView2Environment, ICoreWebView2Environment15, ICoreWebView2EnvironmentOptions,
+    ICoreWebView2Find, ICoreWebView2FindActiveMatchIndexChangedEventHandler,
     ICoreWebView2FindMatchCountChangedEventHandler, ICoreWebView2FindOptions,
     ICoreWebView2FindStartCompletedHandler, ICoreWebView2HistoryChangedEventHandler,
     ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationCompletedEventHandler,
@@ -54,8 +54,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
-    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FindActiveMatchIndexChangedEventHandler, FindMatchCountChangedEventHandler,
     FindStartCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
@@ -889,6 +890,7 @@ pub struct WebViewHost {
     retiring_controller: Rc<std::cell::RefCell<Option<LiveController>>>,
     live_active_flag: Rc<Cell<bool>>,
     last_parent_hwnd: HWND,
+    dns_additional_args: Option<String>,
 }
 
 impl WebViewHost {
@@ -927,6 +929,7 @@ impl WebViewHost {
             retiring_controller: Rc::new(std::cell::RefCell::new(None)),
             live_active_flag: Rc::new(Cell::new(false)),
             last_parent_hwnd: HWND::default(),
+            dns_additional_args: None,
         }
     }
 
@@ -956,6 +959,48 @@ impl WebViewHost {
 
     pub fn has_environment(&self) -> bool {
         self.environment.is_some()
+    }
+
+    pub fn set_dns_browser_args(&mut self, additional_args: Option<String>) -> bool {
+        if self.dns_additional_args == additional_args {
+            return false;
+        }
+        self.dns_additional_args = additional_args;
+        self.release_all_controllers_and_environment();
+        true
+    }
+
+    pub fn release_all_controllers_and_environment(&mut self) {
+        self.pending_target = None;
+        self.controller_creating_for = None;
+        self.live_active_flag.set(false);
+        if let Some(live) = self.live.take() {
+            live.close_and_unregister();
+        }
+        let retained: Vec<_> = self.retained_controllers.drain().map(|(_, v)| v).collect();
+        for r in retained {
+            r.close_and_unregister();
+        }
+        if let Some(ret) = self.retiring_controller.borrow_mut().take() {
+            ret.close_and_unregister();
+        }
+        if let Some(anchor) = self.anchor_controller.borrow_mut().take() {
+            unsafe {
+                let _ = anchor.SetIsVisible(false);
+                let _ = anchor.Close();
+            }
+        }
+        self.anchor_creating.set(false);
+        self.environment = None;
+    }
+
+    fn build_env_options(&self) -> Option<ICoreWebView2EnvironmentOptions> {
+        let args = self.dns_additional_args.as_ref()?;
+        let opts = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            opts.set_additional_browser_arguments(args.clone());
+        }
+        Some(opts.into())
     }
 
     pub fn scroll_restore_enabled(&self) -> bool {
@@ -1072,7 +1117,21 @@ impl WebViewHost {
     ) -> Option<(Option<String>, Option<String>)> {
         let ctrl = self.retained_controllers.remove(&tab_id)?;
         let snapshot = ctrl.current_source_and_title();
-        ctrl.close_and_unregister();
+        if !release_environment_if_idle
+            && self.reuse_environment
+            && self.live.is_none()
+            && self.retained_controllers.is_empty()
+            && let Some(env) = self.environment.clone()
+            && !self.last_parent_hwnd.is_invalid()
+        {
+            ctrl.set_visible(false);
+            if let Some(old_ret) = self.retiring_controller.borrow_mut().replace(ctrl) {
+                old_ret.close_and_unregister();
+            }
+            self.ensure_session_anchor_controller(self.last_parent_hwnd, &env);
+        } else {
+            ctrl.close_and_unregister();
+        }
         if release_environment_if_idle
             && self.live.is_none()
             && self.retained_controllers.is_empty()
@@ -1289,11 +1348,12 @@ impl WebViewHost {
             },
         ));
 
+        let env_opts = self.build_env_options();
         let hr = unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(udf_wide.as_ptr()),
-                None,
+                env_opts.as_ref(),
                 &handler,
             )
         };
@@ -2745,11 +2805,12 @@ impl WebViewHost {
                 }
                 Ok(())
             }));
+        let env_opts = self.build_env_options();
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 PCWSTR(udf_w.as_ptr()),
-                None,
+                env_opts.as_ref(),
                 &env_handler,
             )
         }

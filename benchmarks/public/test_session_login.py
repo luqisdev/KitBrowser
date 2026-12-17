@@ -197,13 +197,33 @@ def run_login_flows(exe_path: str):
         wait_for_event(log_path, "navigation_completed", min_count=nav_count + 1)
         time.sleep(0.3)
 
+        # Flow 4: Navigate another tab to kitbw://newtab while Tab 1 stays logged in
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.15)
+        user32.keybd_event(0x11, 0, 0, 0)
+        user32.keybd_event(ord("T"), 0, 0, 0)
+        time.sleep(0.05)
+        user32.keybd_event(ord("T"), 0, 2, 0)
+        user32.keybd_event(0x11, 0, 2, 0)
+        time.sleep(0.4)
+        navigate_via_address_bar(hwnd, "kitbw://newtab")
+        time.sleep(0.4)
+        click_at(hwnd, 200, 19)
+        time.sleep(0.5)
+        nav_count = len([e for e in read_jsonl(log_path) if e.get("event") == "navigation_completed"])
+        navigate_via_address_bar(hwnd, f"http://127.0.0.1:{port}/protected?tag=flow4_other_tab_newtab")
+        wait_for_event(log_path, "navigation_completed", min_count=nav_count + 1)
+        time.sleep(0.3)
+
         evs = read_jsonl(log_path)
         parked_evs = [e for e in evs if e.get("event") == "controller_closed_and_parked"]
         env_evs = [e for e in evs if e.get("event") == "env_create_requested"]
-        required_tags = {"initial", "flow1_blank", "flow2_other_site", "flow3_settings"}
+        required_tags = {"initial", "flow1_blank", "flow2_other_site", "flow3_settings", "flow4_other_tab_newtab"}
         seen_ok_tags = {c["tag"] for c in auth_checks if c["authenticated"]}
-        all_ok = required_tags.issubset(seen_ok_tags) and all(
-            c["authenticated"] for c in auth_checks
+        all_ok = (
+            required_tags.issubset(seen_ok_tags)
+            and all(c["authenticated"] for c in auth_checks)
+            and len(env_evs) == 1
         )
         return {
             "passed": all_ok,

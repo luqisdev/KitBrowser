@@ -4,6 +4,7 @@ mod bench;
 mod blocker;
 mod bookmarks;
 mod browsing_history;
+mod dns;
 mod downloads;
 mod permissions;
 mod profile;

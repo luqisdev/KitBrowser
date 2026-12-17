@@ -75,6 +75,37 @@ impl SearchEngine {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DnsMode {
+    #[default]
+    System,
+    Cloudflare,
+}
+
+impl DnsMode {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Cloudflare => "cloudflare",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim().to_ascii_lowercase().as_str() {
+            "system" | "default" => Some(Self::System),
+            "cloudflare" | "1.1.1.1" => Some(Self::Cloudflare),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::System => "System DNS",
+            Self::Cloudflare => "Cloudflare (1.1.1.1)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BrowserTheme {
     #[default]
     Graphite,
@@ -186,6 +217,8 @@ pub struct BrowserSettings {
     pub auto_update_enabled: bool,
     /// User-configured custom search engines with keyword shortcuts (e.g., `yt`, `wiki`).
     pub custom_engines: Vec<CustomSearchEngine>,
+    /// Browser-only Secure DNS mode (Default: `System`).
+    pub dns_mode: DnsMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +310,7 @@ impl Default for BrowserSettings {
             blocker_exceptions: Vec::new(),
             auto_update_enabled: true,
             custom_engines: Vec::new(),
+            dns_mode: DnsMode::System,
         }
     }
 }
@@ -355,6 +389,7 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
         "PREF\tauto_update_enabled\t{}\n",
         if settings.auto_update_enabled { 1 } else { 0 }
     ));
+    body.push_str(&format!("PREF\tdns_mode\t{}\n", settings.dns_mode.as_tag()));
     if !settings.custom_engines.is_empty() {
         let joined = settings
             .custom_engines
@@ -694,6 +729,15 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                 parsed.auto_update_enabled = flag;
                 saw_any_pref = true;
             }
+            "dns_mode" => {
+                let Some(mode) = DnsMode::from_tag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("invalid_dns_mode '{val}'"),
+                    };
+                };
+                parsed.dns_mode = mode;
+                saw_any_pref = true;
+            }
             "custom_engines" => {
                 let mut loaded_engines = Vec::new();
                 for item in val
@@ -839,6 +883,7 @@ mod tests {
             blocker_exceptions: vec!["example.com".to_string()],
             auto_update_enabled: false,
             custom_engines: Vec::new(),
+            dns_mode: DnsMode::Cloudflare,
         };
         store
             .apply_and_save(&tmp_dir, custom.clone())
@@ -885,6 +930,7 @@ mod tests {
             blocker_exceptions: Vec::new(),
             auto_update_enabled: true,
             custom_engines: Vec::new(),
+            dns_mode: DnsMode::System,
         };
         store
             .apply_and_save(&tmp_dir, saved_initial.clone())
@@ -908,6 +954,7 @@ mod tests {
             blocker_exceptions: Vec::new(),
             auto_update_enabled: false,
             custom_engines: Vec::new(),
+            dns_mode: DnsMode::Cloudflare,
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");
