@@ -20,36 +20,38 @@ use windows::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FW_BOLD, FW_MEDIUM, FW_NORMAL,
     FW_SEMIBOLD, FillRect, GetDC, GetDIBits, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
     InvalidateRect, LineTo, MoveToEx, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-    Polygon, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
-    UpdateWindow,
+    Polygon, Polyline, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_CONTROL, VK_D, VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_F, VK_F3, VK_F5,
-    VK_F10, VK_H, VK_HOME, VK_J, VK_L, VK_LEFT, VK_M, VK_MENU, VK_NEXT, VK_O, VK_OEM_COMMA,
+    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_D, VK_DOWN, VK_E, VK_END, VK_ESCAPE, VK_F, VK_F3,
+    VK_F5, VK_F10, VK_H, VK_HOME, VK_J, VK_L, VK_LEFT, VK_M, VK_MENU, VK_NEXT, VK_O, VK_OEM_COMMA,
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_SPACE, VK_T, VK_TAB, VK_UP, VK_W,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, ES_LEFT, GWLP_USERDATA, GWLP_WNDPROC, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IDC_HAND,
-    KillTimer, LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    DispatchMessageW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_WANTRETURN,
+    GWLP_USERDATA, GWLP_WNDPROC, GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDC_HAND, KillTimer, LoadCursorW,
+    MB_ICONERROR, MB_OK, MSG, MessageBoxW, MoveWindow, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
     SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCursor,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETFONT, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT,
-    WM_QUIT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_USER,
-    WNDCLASSEXW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETFONT,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_PAINT, WM_QUIT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN,
+    WM_TIMER, WM_USER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
-use windows_core::{PCWSTR, w};
+use windows_core::{PCWSTR, PWSTR, w};
 
 use crate::bench::{BenchOptions, TelemetryLogger};
 use crate::bookmarks::{
@@ -98,6 +100,11 @@ const ID_EDIT_BM_SEARCH: usize = 1006;
 const ID_EDIT_HX_SEARCH: usize = 1007;
 const ID_EDIT_DL_SAVE_AS_PATH: usize = 1008;
 const ID_EDIT_SETTINGS_SEARCH: usize = 1009;
+const ID_EDIT_REPORT_TITLE: usize = 1010;
+const ID_EDIT_REPORT_STEPS: usize = 1011;
+const ID_EDIT_REPORT_EXPECTED: usize = 1012;
+const ID_EDIT_REPORT_ACTUAL: usize = 1013;
+const ID_EDIT_REPORT_PREVIEW: usize = 1014;
 
 const BOOKMARK_PANEL_VISIBLE_ROWS: usize = 4;
 const HISTORY_PANEL_VISIBLE_ROWS: usize = 4;
@@ -136,7 +143,7 @@ const ANIM_SETTINGS_CONTENT_MS: f32 = 200.0;
 const ANIM_CONTROL_HOVER_MS: f32 = 120.0;
 
 const SETTINGS_FOCUS_ITEM_COUNT: usize = 6;
-const BROWSER_MENU_ITEM_COUNT: usize = 5;
+const BROWSER_MENU_ITEM_COUNT: usize = 6;
 
 const SESSION_SAVE_DEBOUNCE_MS: u32 = 350;
 const BROWSING_HISTORY_SAVE_DEBOUNCE_MS: u32 = 450;
@@ -815,6 +822,36 @@ pub struct BrowserApp {
     browser_menu_hover: Option<usize>,
     browser_menu_pressed: Option<usize>,
     browser_menu_class_registered: bool,
+    help_submenu_hwnd: HWND,
+    help_submenu_open: bool,
+    help_submenu_hover: bool,
+    help_submenu_pressed: bool,
+    help_submenu_class_registered: bool,
+    report_issue_hwnd: HWND,
+    report_issue_class_registered: bool,
+    report_title_edit: HWND,
+    report_steps_edit: HWND,
+    report_expected_edit: HWND,
+    report_actual_edit: HWND,
+    report_preview_edit: HWND,
+    report_edit_brush: HBRUSH,
+    report_edit_brush_col: COLORREF,
+    report_copy_btn_rect: RECT,
+    report_open_btn_rect: RECT,
+    report_close_btn_rect: RECT,
+    report_hover_btn: u8,
+    report_pressed_btn: u8,
+    report_status_msg: Option<String>,
+    report_syncing_preview: bool,
+    report_preview_custom: bool,
+    report_draft_title: String,
+    report_draft_steps: String,
+    report_draft_expected: String,
+    report_draft_actual: String,
+    report_draft_preview: String,
+    report_diag_kitbw: String,
+    report_diag_win: String,
+    report_diag_wv2: String,
     workspace_menu_hwnd: HWND,
     workspace_menu_class_registered: bool,
     workspace_menu_open: bool,
@@ -1306,6 +1343,36 @@ impl BrowserApp {
             browser_menu_hover: None,
             browser_menu_pressed: None,
             browser_menu_class_registered: false,
+            help_submenu_hwnd: HWND::default(),
+            help_submenu_open: false,
+            help_submenu_hover: false,
+            help_submenu_pressed: false,
+            help_submenu_class_registered: false,
+            report_issue_hwnd: HWND::default(),
+            report_issue_class_registered: false,
+            report_title_edit: HWND::default(),
+            report_steps_edit: HWND::default(),
+            report_expected_edit: HWND::default(),
+            report_actual_edit: HWND::default(),
+            report_preview_edit: HWND::default(),
+            report_edit_brush: HBRUSH::default(),
+            report_edit_brush_col: COLORREF(0),
+            report_copy_btn_rect: RECT::default(),
+            report_open_btn_rect: RECT::default(),
+            report_close_btn_rect: RECT::default(),
+            report_hover_btn: 0,
+            report_pressed_btn: 0,
+            report_status_msg: None,
+            report_syncing_preview: false,
+            report_preview_custom: false,
+            report_draft_title: String::new(),
+            report_draft_steps: String::new(),
+            report_draft_expected: String::new(),
+            report_draft_actual: String::new(),
+            report_draft_preview: String::new(),
+            report_diag_kitbw: String::new(),
+            report_diag_win: String::new(),
+            report_diag_wv2: String::new(),
             workspace_menu_hwnd: HWND::default(),
             workspace_menu_class_registered: false,
             workspace_menu_open: false,
@@ -7638,6 +7705,7 @@ impl BrowserApp {
     }
 
     pub fn close_browser_menu(&mut self) {
+        self.close_help_submenu();
         if !self.browser_menu_open {
             return;
         }
@@ -7695,6 +7763,7 @@ impl BrowserApp {
             2 => self.open_downloads_panel(),
             3 => self.open_settings_panel(),
             4 => self.open_memory_panel(),
+            5 => self.toggle_help_submenu(),
             _ => return false,
         }
         true
@@ -13449,7 +13518,20 @@ impl BrowserApp {
                 }
                 return true;
             }
+            if !shift_down && vk == VK_RIGHT.0 && self.browser_menu_focused_item == 5 {
+                self.open_help_submenu();
+                return true;
+            }
+            if !shift_down && vk == VK_LEFT.0 && self.help_submenu_open {
+                self.close_help_submenu();
+                return true;
+            }
             if !shift_down && (vk == VK_RETURN.0 || vk == VK_SPACE.0) {
+                if self.help_submenu_open {
+                    self.close_browser_menu();
+                    self.open_report_issue_dialog();
+                    return true;
+                }
                 let target = self.browser_menu_focused_item;
                 self.activate_browser_menu_item(target);
                 return true;
@@ -17987,6 +18069,24 @@ impl BrowserApp {
                 let _ = DestroyWindow(self.browser_menu_hwnd);
             }
             self.browser_menu_hwnd = HWND::default();
+        }
+        if !self.help_submenu_hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.help_submenu_hwnd);
+            }
+            self.help_submenu_hwnd = HWND::default();
+        }
+        if !self.report_issue_hwnd.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.report_issue_hwnd);
+            }
+            self.report_issue_hwnd = HWND::default();
+        }
+        if !self.report_edit_brush.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.report_edit_brush.0));
+            }
+            self.report_edit_brush = HBRUSH::default();
         }
         if !self.workspace_menu_hwnd.is_invalid() {
             unsafe {
@@ -23987,6 +24087,10 @@ unsafe extern "system" fn edit_subclass_proc(
                     }
                 }
             }
+            if vk == VK_BACK.0 && ctrl_down && !alt_down && !shift_down {
+                handle_edit_ctrl_backspace(hwnd);
+                return LRESULT(0);
+            }
             if ctrl_down && (vk == b'A' as u16) {
                 unsafe {
                     SendMessageW(hwnd, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -24017,9 +24121,9 @@ unsafe extern "system" fn edit_subclass_proc(
             }
         }
         WM_CHAR => {
-            // Suppress system beep on Enter, Escape, Tab, or Ctrl+A/T/W/L
+            // Suppress system beep or stray control glyphs on Enter, Escape, Tab, Ctrl+Backspace (0x7F), or Ctrl+A/T/W/L
             let ch = wparam.0 as u16;
-            if matches!(ch, 1 | 9 | 10 | 12 | 13 | 20 | 23 | 27) {
+            if matches!(ch, 1 | 9 | 10 | 12 | 13 | 20 | 23 | 27 | 127) {
                 return LRESULT(0);
             }
         }
@@ -24038,6 +24142,131 @@ unsafe extern "system" fn edit_subclass_proc(
     }
 
     unsafe { CallWindowProcW(data.orig_proc, hwnd, msg, wparam, lparam) }
+}
+
+fn is_edit_horiz_ws(ch: char) -> bool {
+    ch == ' ' || ch == '\t'
+}
+
+fn is_edit_newline_unit(unit: u16) -> bool {
+    unit == b'\n' as u16 || unit == b'\r' as u16
+}
+
+fn is_edit_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn decode_prev_utf16_char(units: &[u16], end: usize) -> Option<(char, usize)> {
+    if end == 0 || end > units.len() {
+        return None;
+    }
+    let last = units[end - 1];
+    if (0xDC00..=0xDFFF).contains(&last) && end >= 2 {
+        let lead = units[end - 2];
+        if (0xD800..=0xDBFF).contains(&lead) {
+            let cp = 0x10000 + (((lead as u32 - 0xD800) << 10) | (last as u32 - 0xDC00));
+            if let Some(ch) = char::from_u32(cp) {
+                return Some((ch, end - 2));
+            }
+        }
+    }
+    Some((
+        char::from_u32(last as u32).unwrap_or(char::REPLACEMENT_CHARACTER),
+        end - 1,
+    ))
+}
+
+/// Computes the UTF-16 `(start, end)` range to delete for Ctrl+Backspace in a Win32 EDIT control.
+fn ctrl_backspace_edit_range(
+    units: &[u16],
+    sel_start: usize,
+    sel_end: usize,
+) -> Option<(usize, usize)> {
+    let len = units.len();
+    let s = sel_start.min(sel_end).min(len);
+    let e = sel_start.max(sel_end).min(len);
+    if s < e {
+        return Some((s, e));
+    }
+    if s == 0 || is_edit_newline_unit(units[s - 1]) {
+        return None;
+    }
+
+    let mut pos = s;
+    while pos > 0 && !is_edit_newline_unit(units[pos - 1]) {
+        let Some((ch, prev)) = decode_prev_utf16_char(units, pos) else {
+            break;
+        };
+        if !is_edit_horiz_ws(ch) {
+            break;
+        }
+        pos = prev;
+    }
+
+    if pos > 0
+        && !is_edit_newline_unit(units[pos - 1])
+        && let Some((ch, prev)) = decode_prev_utf16_char(units, pos)
+    {
+        if is_edit_word_char(ch) {
+            pos = prev;
+            while pos > 0 && !is_edit_newline_unit(units[pos - 1]) {
+                let Some((next_ch, next_prev)) = decode_prev_utf16_char(units, pos) else {
+                    break;
+                };
+                if !is_edit_word_char(next_ch) {
+                    break;
+                }
+                pos = next_prev;
+            }
+        } else if !is_edit_horiz_ws(ch) {
+            pos = prev;
+            while pos > 0 && !is_edit_newline_unit(units[pos - 1]) {
+                let Some((next_ch, next_prev)) = decode_prev_utf16_char(units, pos) else {
+                    break;
+                };
+                if is_edit_word_char(next_ch) || is_edit_horiz_ws(next_ch) {
+                    break;
+                }
+                pos = next_prev;
+            }
+        }
+    }
+
+    if pos < s { Some((pos, s)) } else { None }
+}
+
+fn handle_edit_ctrl_backspace(hwnd: HWND) {
+    unsafe {
+        let mut sel_start: u32 = 0;
+        let mut sel_end: u32 = 0;
+        let _ = SendMessageW(
+            hwnd,
+            EM_GETSEL,
+            Some(WPARAM(&mut sel_start as *mut u32 as usize)),
+            Some(LPARAM(&mut sel_end as *mut u32 as isize)),
+        );
+        let text_len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        let mut buf = vec![0u16; text_len + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf) as usize;
+        let units = &buf[..copied.min(text_len)];
+        if let Some((del_start, del_end)) =
+            ctrl_backspace_edit_range(units, sel_start as usize, sel_end as usize)
+        {
+            let _ = SendMessageW(
+                hwnd,
+                EM_SETSEL,
+                Some(WPARAM(del_start)),
+                Some(LPARAM(del_end as isize)),
+            );
+            let empty = [0u16];
+            let _ = SendMessageW(
+                hwnd,
+                EM_REPLACESEL,
+                Some(WPARAM(1)),
+                Some(LPARAM(empty.as_ptr() as isize)),
+            );
+        }
+    }
 }
 
 fn pt_in_rect(rc: RECT, pt: POINT) -> bool {
@@ -26158,6 +26387,56 @@ fn draw_icon_download(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
     }
 }
 
+fn draw_icon_help(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let sz = (rc.right - rc.left).min(rc.bottom - rc.top).max(12);
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    let r = ((sz * 7) / 20).max(5);
+    unsafe {
+        let pen = CreatePen(PS_SOLID, stroke_w, color);
+        let null_br = GetStockObject(NULL_BRUSH);
+        let op = SelectObject(hdc, HGDIOBJ(pen.0));
+        let ob = SelectObject(hdc, null_br);
+        let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+        let q_pts = [
+            POINT {
+                x: cx - (sz * 2) / 20,
+                y: cy - (sz * 2) / 20,
+            },
+            POINT {
+                x: cx,
+                y: cy - (sz * 4) / 20,
+            },
+            POINT {
+                x: cx + (sz * 2) / 20,
+                y: cy - (sz * 2) / 20,
+            },
+            POINT { x: cx, y: cy },
+            POINT {
+                x: cx,
+                y: cy + sz / 20,
+            },
+        ];
+        let _ = Polyline(hdc, &q_pts);
+        let dot_r = (stroke_w / 2).max(1);
+        let dot_br = CreateSolidBrush(color);
+        let ob2 = SelectObject(hdc, HGDIOBJ(dot_br.0));
+        let dot_y = cy + (sz * 4) / 20;
+        let _ = Ellipse(
+            hdc,
+            cx - dot_r,
+            dot_y - dot_r,
+            cx + dot_r + 1,
+            dot_y + dot_r + 1,
+        );
+        SelectObject(hdc, ob2);
+        let _ = DeleteObject(HGDIOBJ(dot_br.0));
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
 fn draw_icon_settings(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
     // 20-unit grid: compact 8-tooth gear outline with clear center opening
     let sz = (rc.right - rc.left).min(rc.bottom - rc.top).max(12);
@@ -28110,6 +28389,1063 @@ unsafe extern "system" fn workspace_menu_wnd_proc(
     }
 }
 
+const HELP_SUBMENU_POPUP_CLASS: PCWSTR = w!("KitbwHelpMenuPopup");
+const HELP_SUBMENU_W: i32 = 196;
+const REPORT_ISSUE_WINDOW_CLASS: PCWSTR = w!("KitbwReportIssueWindow");
+
+fn read_windows_build_string() -> String {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return "Windows x64".to_string();
+        }
+        let read_sz = |name: PCWSTR| -> Option<String> {
+            let mut ty = REG_VALUE_TYPE(0);
+            let mut bytes = 0u32;
+            if RegQueryValueExW(hkey, name, None, Some(&mut ty), None, Some(&mut bytes)).is_err()
+                || bytes < 2
+            {
+                return None;
+            }
+            let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+            if RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut bytes),
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+            if s.is_empty() { None } else { Some(s) }
+        };
+        let read_dword = |name: PCWSTR| -> Option<u32> {
+            let mut ty = REG_VALUE_TYPE(0);
+            let mut val: u32 = 0;
+            let mut bytes = std::mem::size_of::<u32>() as u32;
+            if RegQueryValueExW(
+                hkey,
+                name,
+                None,
+                Some(&mut ty),
+                Some((&raw mut val).cast()),
+                Some(&mut bytes),
+            )
+            .is_ok()
+            {
+                Some(val)
+            } else {
+                None
+            }
+        };
+        let build = read_sz(w!("CurrentBuildNumber"));
+        let ubr = read_dword(w!("UBR"));
+        let disp = read_sz(w!("DisplayVersion"));
+        let _ = RegCloseKey(hkey);
+        match (build, ubr, disp) {
+            (Some(b), Some(u), Some(d)) => format!("Windows (Build {b}.{u}, {d})"),
+            (Some(b), Some(u), None) => format!("Windows (Build {b}.{u})"),
+            (Some(b), None, Some(d)) => format!("Windows (Build {b}, {d})"),
+            (Some(b), None, None) => format!("Windows (Build {b})"),
+            _ => "Windows x64".to_string(),
+        }
+    }
+}
+
+fn read_webview2_runtime_version() -> String {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    unsafe {
+        let mut ver_ptr = PWSTR::null();
+        if webview2_com::Microsoft::Web::WebView2::Win32::GetAvailableCoreWebView2BrowserVersionString(
+            PCWSTR::null(),
+            &raw mut ver_ptr,
+        )
+        .is_ok()
+            && !ver_ptr.is_null()
+        {
+            let s = ver_ptr.to_string().unwrap_or_else(|_| "Unknown".to_string());
+            CoTaskMemFree(Some(ver_ptr.0.cast()));
+            if !s.trim().is_empty() {
+                return s;
+            }
+        }
+    }
+    "Not detected".to_string()
+}
+
+fn collect_report_diagnostics() -> (String, String, String) {
+    (
+        env!("CARGO_PKG_VERSION").to_string(),
+        read_windows_build_string(),
+        read_webview2_runtime_version(),
+    )
+}
+
+fn build_issue_report_preview(
+    title: &str,
+    steps: &str,
+    expected: &str,
+    actual: &str,
+    kitbw_ver: &str,
+    win_build: &str,
+    wv2_ver: &str,
+) -> String {
+    let t = title.trim();
+    let s = if steps.trim().is_empty() {
+        "1. \n2. ".to_string()
+    } else {
+        steps.trim().replace("\r\n", "\n")
+    };
+    let e = if expected.trim().is_empty() {
+        "(describe expected behavior)".to_string()
+    } else {
+        expected.trim().replace("\r\n", "\n")
+    };
+    let a = if actual.trim().is_empty() {
+        "(describe actual behavior)".to_string()
+    } else {
+        actual.trim().replace("\r\n", "\n")
+    };
+    let mut out = String::new();
+    if !t.is_empty() {
+        out.push_str(&format!("Title: {t}\n\n"));
+    }
+    out.push_str(&format!(
+        "## Steps to reproduce\n{s}\n\n## Expected result\n{e}\n\n## Actual result\n{a}\n\n## Environment\n- KitBrowser: {kitbw_ver}\n- Windows: {win_build}\n- WebView2 Runtime: {wv2_ver}"
+    ));
+    out.replace('\n', "\r\n")
+}
+
+const GITHUB_NEW_ISSUE_URL: &str = "https://github.com/luqisdev/KitBrowser/issues/new";
+
+fn get_edit_window_text(hwnd: HWND) -> String {
+    if hwnd.is_invalid() {
+        return String::new();
+    }
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd).max(0) as usize;
+        if len == 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf) as usize;
+        String::from_utf16_lossy(&buf[..copied.min(len)])
+    }
+}
+
+fn set_edit_window_text(hwnd: HWND, text: &str) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let wide = pwstr_from_str(text);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    }
+}
+
+impl BrowserApp {
+    fn ensure_help_submenu_created(&mut self) -> bool {
+        if !self.help_submenu_hwnd.is_invalid() {
+            return true;
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        if !self.help_submenu_class_registered {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(help_submenu_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: unsafe { LoadCursorW(None, IDC_HAND).unwrap_or_default() },
+                lpszClassName: HELP_SUBMENU_POPUP_CLASS,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+            self.help_submenu_class_registered = true;
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                HELP_SUBMENU_POPUP_CLASS,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                Some(self.hwnd),
+                None,
+                Some(hinst.into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut BrowserApp) as isize);
+        }
+        self.help_submenu_hwnd = hwnd;
+        true
+    }
+
+    pub fn open_help_submenu(&mut self) {
+        if !self.browser_menu_open || !self.ensure_help_submenu_created() {
+            return;
+        }
+        self.help_submenu_open = true;
+        self.help_submenu_hover = false;
+        self.help_submenu_pressed = false;
+        let dpi = self.layout.dpi.max(96) as i32;
+        let row_h = mul_div(BROWSER_MENU_POPUP_ROW_H, dpi, 96);
+        let pad_v = mul_div(BROWSER_MENU_POPUP_PAD_V, dpi, 96);
+        let sub_w = mul_div(HELP_SUBMENU_W, dpi, 96);
+        let sub_h = row_h + pad_v * 2;
+        let mut menu_rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.browser_menu_hwnd, &mut menu_rc);
+        }
+        let sub_x = (menu_rc.left - sub_w - mul_div(6, dpi, 96)).max(8);
+        let sub_y = menu_rc.top + pad_v + 5 * row_h - pad_v;
+        unsafe {
+            let _ = SetWindowPos(
+                self.help_submenu_hwnd,
+                None,
+                sub_x,
+                sub_y,
+                sub_w,
+                sub_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
+            );
+            let _ = ShowWindow(self.help_submenu_hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(Some(self.help_submenu_hwnd), None, false);
+        }
+    }
+
+    pub fn close_help_submenu(&mut self) {
+        self.help_submenu_open = false;
+        self.help_submenu_hover = false;
+        self.help_submenu_pressed = false;
+        if !self.help_submenu_hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.help_submenu_hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn toggle_help_submenu(&mut self) {
+        if self.help_submenu_open {
+            self.close_help_submenu();
+        } else {
+            self.open_help_submenu();
+        }
+    }
+
+    fn paint_help_submenu_popup(&self, hdc: HDC, client_rc: RECT) {
+        let pal = self.palette();
+        let dpi = self.layout.dpi.max(96) as i32;
+        let pad_v = mul_div(BROWSER_MENU_POPUP_PAD_V, dpi, 96);
+        let pad_h = mul_div(BROWSER_MENU_POPUP_PAD_H, dpi, 96);
+        let radius = mul_div(12, dpi, 96);
+        let row_radius = mul_div(8, dpi, 96);
+        unsafe {
+            let bg_brush = CreateSolidBrush(pal.bg_card);
+            let border_pen = CreatePen(PS_SOLID, 1, pal.border_subtle);
+            let ob = SelectObject(hdc, HGDIOBJ(bg_brush.0));
+            let op = SelectObject(hdc, HGDIOBJ(border_pen.0));
+            let _ = FillRect(hdc, &client_rc, bg_brush);
+            let _ = RoundRect(
+                hdc,
+                client_rc.left,
+                client_rc.top,
+                client_rc.right,
+                client_rc.bottom,
+                radius,
+                radius,
+            );
+            SelectObject(hdc, op);
+            SelectObject(hdc, ob);
+            let _ = DeleteObject(HGDIOBJ(border_pen.0));
+            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+            SetBkMode(hdc, TRANSPARENT);
+        }
+        let row_rc = RECT {
+            left: client_rc.left + pad_h,
+            top: client_rc.top + pad_v,
+            right: client_rc.right - pad_h,
+            bottom: client_rc.bottom - pad_v,
+        };
+        if self.help_submenu_pressed || self.help_submenu_hover {
+            let bg = if self.help_submenu_pressed {
+                pal.bg_btn_pressed
+            } else {
+                pal.bg_btn_hover
+            };
+            draw_round_box(hdc, row_rc, row_radius, bg, bg);
+        }
+        let mut lbl_rc = RECT {
+            left: row_rc.left + mul_div(10, dpi, 96),
+            top: row_rc.top,
+            right: row_rc.right - mul_div(10, dpi, 96),
+            bottom: row_rc.bottom,
+        };
+        draw_text_line(
+            hdc,
+            "Report an issue",
+            &mut lbl_rc,
+            self.fonts.ui_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+
+    pub fn open_report_issue_dialog(&mut self) {
+        self.close_browser_menu();
+        if self.report_diag_kitbw.is_empty() {
+            let (kv, wb, wv) = collect_report_diagnostics();
+            self.report_diag_kitbw = kv;
+            self.report_diag_win = wb;
+            self.report_diag_wv2 = wv;
+        }
+        if !self.report_preview_custom && self.report_draft_preview.is_empty() {
+            self.report_draft_preview = build_issue_report_preview(
+                &self.report_draft_title,
+                &self.report_draft_steps,
+                &self.report_draft_expected,
+                &self.report_draft_actual,
+                &self.report_diag_kitbw,
+                &self.report_diag_win,
+                &self.report_diag_wv2,
+            );
+        }
+        self.report_status_msg = None;
+
+        if self.report_issue_hwnd.is_invalid() {
+            let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+            if !self.report_issue_class_registered {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(report_issue_wnd_proc),
+                    hInstance: hinst.into(),
+                    hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+                    lpszClassName: REPORT_ISSUE_WINDOW_CLASS,
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = RegisterClassExW(&wc);
+                }
+                self.report_issue_class_registered = true;
+            }
+            let dpi = self.layout.dpi.max(96) as i32;
+            let mut main_rc = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(self.hwnd, &mut main_rc);
+            }
+            let main_w = (main_rc.right - main_rc.left).max(320);
+            let main_h = (main_rc.bottom - main_rc.top).max(360);
+            let margin = mul_div(24, dpi, 96);
+            let dlg_w = mul_div(620, dpi, 96).min((main_w - margin).max(320));
+            let dlg_h = mul_div(640, dpi, 96).min((main_h - margin).max(360));
+            let dlg_x = main_rc.left + ((main_rc.right - main_rc.left) - dlg_w) / 2;
+            let dlg_y = main_rc.top + ((main_rc.bottom - main_rc.top) - dlg_h) / 2;
+            let dlg = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    REPORT_ISSUE_WINDOW_CLASS,
+                    w!("Report an issue — KitBrowser"),
+                    WS_POPUP | WS_BORDER,
+                    dlg_x.max(20),
+                    dlg_y.max(20),
+                    dlg_w,
+                    dlg_h,
+                    Some(self.hwnd),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .unwrap_or_default()
+            };
+            if dlg.is_invalid() {
+                return;
+            }
+            unsafe {
+                SetWindowLongPtrW(dlg, GWLP_USERDATA, (self as *mut BrowserApp) as isize);
+            }
+            self.report_issue_hwnd = dlg;
+
+            let mk_edit = |id: usize, multiline: bool| -> HWND {
+                let mut style = WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
+                if multiline {
+                    style = WS_CHILD.0
+                        | WS_VISIBLE.0
+                        | WS_TABSTOP.0
+                        | WS_VSCROLL.0
+                        | ES_MULTILINE as u32
+                        | ES_AUTOVSCROLL as u32
+                        | ES_WANTRETURN as u32;
+                }
+                let e = unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE(0),
+                        w!("EDIT"),
+                        w!(""),
+                        WINDOW_STYLE(style),
+                        0,
+                        0,
+                        100,
+                        24,
+                        Some(dlg),
+                        Some(HMENU(id as *mut _)),
+                        Some(hinst.into()),
+                        None,
+                    )
+                    .unwrap_or_default()
+                };
+                if !e.is_invalid() {
+                    unsafe {
+                        let _ = SendMessageW(
+                            e,
+                            WM_SETFONT,
+                            Some(WPARAM(self.fonts.ui_font.0 as usize)),
+                            Some(LPARAM(1)),
+                        );
+                    }
+                    subclass_edit_control(e, dlg, id);
+                }
+                e
+            };
+            self.report_title_edit = mk_edit(ID_EDIT_REPORT_TITLE, false);
+            self.report_steps_edit = mk_edit(ID_EDIT_REPORT_STEPS, true);
+            self.report_expected_edit = mk_edit(ID_EDIT_REPORT_EXPECTED, true);
+            self.report_actual_edit = mk_edit(ID_EDIT_REPORT_ACTUAL, true);
+            self.report_preview_edit = mk_edit(ID_EDIT_REPORT_PREVIEW, true);
+        }
+
+        self.report_syncing_preview = true;
+        set_edit_window_text(self.report_title_edit, &self.report_draft_title);
+        set_edit_window_text(self.report_steps_edit, &self.report_draft_steps);
+        set_edit_window_text(self.report_expected_edit, &self.report_draft_expected);
+        set_edit_window_text(self.report_actual_edit, &self.report_draft_actual);
+        set_edit_window_text(self.report_preview_edit, &self.report_draft_preview);
+        self.report_syncing_preview = false;
+
+        let dpi = self.layout.dpi.max(96) as i32;
+        let mut main_rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut main_rc);
+        }
+        let main_w = (main_rc.right - main_rc.left).max(320);
+        let main_h = (main_rc.bottom - main_rc.top).max(360);
+        let margin = mul_div(24, dpi, 96);
+        let dlg_w = mul_div(620, dpi, 96).min((main_w - margin).max(320));
+        let dlg_h = mul_div(640, dpi, 96).min((main_h - margin).max(360));
+        let dlg_x = main_rc.left + ((main_rc.right - main_rc.left) - dlg_w) / 2;
+        let dlg_y = main_rc.top + ((main_rc.bottom - main_rc.top) - dlg_h) / 2;
+        unsafe {
+            let _ = SetWindowPos(
+                self.report_issue_hwnd,
+                None,
+                dlg_x,
+                dlg_y,
+                dlg_w,
+                dlg_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            );
+        }
+
+        self.layout_report_issue_window();
+        unsafe {
+            let _ = ShowWindow(self.report_issue_hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(self.report_issue_hwnd);
+            if !self.report_title_edit.is_invalid() {
+                let _ = SetFocus(Some(self.report_title_edit));
+            }
+            let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+        }
+    }
+
+    fn layout_report_issue_window(&mut self) {
+        if self.report_issue_hwnd.is_invalid() {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.report_issue_hwnd, &mut rc);
+        }
+        let dpi = self.layout.dpi.max(96) as i32;
+        let pad = mul_div(18, dpi, 96);
+        let w = (rc.right - rc.left).max(200);
+        let inner_w = w - pad * 2;
+        let close_sz = mul_div(28, dpi, 96);
+        self.report_close_btn_rect = RECT {
+            left: w - pad - close_sz,
+            top: mul_div(12, dpi, 96),
+            right: w - pad,
+            bottom: mul_div(12, dpi, 96) + close_sz,
+        };
+        let mut y = mul_div(52, dpi, 96);
+        let lbl_h = mul_div(18, dpi, 96);
+        let gap = mul_div(8, dpi, 96);
+        let pos_edit = |e: HWND, x: i32, ey: i32, ew: i32, eh: i32| {
+            if !e.is_invalid() {
+                unsafe {
+                    let _ = MoveWindow(e, x, ey, ew, eh, true);
+                }
+            }
+        };
+        let title_h = mul_div(26, dpi, 96);
+        y += lbl_h + mul_div(2, dpi, 96);
+        pos_edit(
+            self.report_title_edit,
+            pad + 6,
+            y + 3,
+            inner_w - 12,
+            title_h - 6,
+        );
+        y += title_h + gap;
+
+        let multi_h = mul_div(56, dpi, 96);
+        y += lbl_h + mul_div(2, dpi, 96);
+        pos_edit(
+            self.report_steps_edit,
+            pad + 6,
+            y + 4,
+            inner_w - 12,
+            multi_h - 8,
+        );
+        y += multi_h + gap;
+
+        let half_w = (inner_w - gap) / 2;
+        y += lbl_h + mul_div(2, dpi, 96);
+        pos_edit(
+            self.report_expected_edit,
+            pad + 6,
+            y + 4,
+            half_w - 12,
+            multi_h - 8,
+        );
+        pos_edit(
+            self.report_actual_edit,
+            pad + half_w + gap + 6,
+            y + 4,
+            half_w - 12,
+            multi_h - 8,
+        );
+        y += multi_h + gap;
+
+        let btn_h = mul_div(34, dpi, 96);
+        let footer_h = btn_h + mul_div(42, dpi, 96);
+        let preview_h =
+            ((rc.bottom - rc.top) - y - lbl_h - footer_h - gap).max(mul_div(110, dpi, 96));
+        y += lbl_h + mul_div(2, dpi, 96);
+        pos_edit(
+            self.report_preview_edit,
+            pad + 6,
+            y + 4,
+            inner_w - 12,
+            preview_h - 8,
+        );
+        y += preview_h + mul_div(12, dpi, 96);
+
+        let avail_btn_w = (w - pad * 2 - gap).max(200);
+        let copy_w = mul_div(132, dpi, 96).min((avail_btn_w * 40) / 100);
+        let open_w = mul_div(200, dpi, 96).min(avail_btn_w - copy_w);
+        self.report_copy_btn_rect = RECT {
+            left: pad,
+            top: y,
+            right: pad + copy_w,
+            bottom: y + btn_h,
+        };
+        self.report_open_btn_rect = RECT {
+            left: pad + copy_w + mul_div(10, dpi, 96),
+            top: y,
+            right: pad + copy_w + mul_div(10, dpi, 96) + open_w,
+            bottom: y + btn_h,
+        };
+    }
+
+    fn on_report_field_changed(&mut self, control_id: usize) {
+        if self.report_syncing_preview {
+            return;
+        }
+        match control_id {
+            ID_EDIT_REPORT_TITLE => {
+                self.report_draft_title = get_edit_window_text(self.report_title_edit);
+            }
+            ID_EDIT_REPORT_STEPS => {
+                self.report_draft_steps = get_edit_window_text(self.report_steps_edit);
+            }
+            ID_EDIT_REPORT_EXPECTED => {
+                self.report_draft_expected = get_edit_window_text(self.report_expected_edit);
+            }
+            ID_EDIT_REPORT_ACTUAL => {
+                self.report_draft_actual = get_edit_window_text(self.report_actual_edit);
+            }
+            ID_EDIT_REPORT_PREVIEW => {
+                self.report_draft_preview = get_edit_window_text(self.report_preview_edit);
+                self.report_preview_custom = true;
+                return;
+            }
+            _ => return,
+        }
+        if !self.report_preview_custom {
+            self.report_draft_preview = build_issue_report_preview(
+                &self.report_draft_title,
+                &self.report_draft_steps,
+                &self.report_draft_expected,
+                &self.report_draft_actual,
+                &self.report_diag_kitbw,
+                &self.report_diag_win,
+                &self.report_diag_wv2,
+            );
+            self.report_syncing_preview = true;
+            set_edit_window_text(self.report_preview_edit, &self.report_draft_preview);
+            self.report_syncing_preview = false;
+        }
+    }
+
+    fn copy_report_issue_to_clipboard(&mut self) {
+        let exact = get_edit_window_text(self.report_preview_edit);
+        self.report_draft_preview = exact.clone();
+        let ok = copy_text_to_clipboard(self.report_issue_hwnd, &exact);
+        self.report_status_msg = Some(if ok {
+            "Copied exact preview to clipboard.".to_string()
+        } else {
+            "Unable to access clipboard.".to_string()
+        });
+        unsafe {
+            let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+        }
+    }
+
+    fn open_report_issue_in_github(&mut self) {
+        let title = get_edit_window_text(self.report_title_edit);
+        let preview = get_edit_window_text(self.report_preview_edit);
+        self.report_draft_title = title;
+        self.report_draft_preview = preview;
+        self.create_new_tab();
+        self.submit_input(GITHUB_NEW_ISSUE_URL, false);
+        self.report_status_msg = Some(
+            "Opened GitHub new-issue page in a new tab. Use Copy report to paste your draft."
+                .to_string(),
+        );
+        unsafe {
+            let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+        }
+    }
+
+    fn close_report_issue_dialog(&mut self) {
+        if !self.report_issue_hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.report_issue_hwnd, SW_HIDE);
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+    }
+
+    fn paint_report_issue_window(&self, hdc: HDC, client_rc: RECT) {
+        let pal = self.palette();
+        let dpi = self.layout.dpi.max(96) as i32;
+        let pad = mul_div(18, dpi, 96);
+        let gap = mul_div(8, dpi, 96);
+        let w = client_rc.right - client_rc.left;
+        let inner_w = w - pad * 2;
+        let half_w = (inner_w - gap) / 2;
+        fill_solid_rect(hdc, client_rc, pal.bg_tab_strip);
+        unsafe {
+            SetBkMode(hdc, TRANSPARENT);
+        }
+        let mut hdr_rc = RECT {
+            left: pad,
+            top: mul_div(12, dpi, 96),
+            right: self.report_close_btn_rect.left - gap,
+            bottom: mul_div(42, dpi, 96),
+        };
+        draw_text_line(
+            hdc,
+            "Report an issue",
+            &mut hdr_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let c_bg = if self.report_pressed_btn == 3 {
+            pal.bg_btn_pressed
+        } else if self.report_hover_btn == 3 {
+            pal.bg_btn_hover
+        } else {
+            pal.bg_tab_idle
+        };
+        draw_round_box(
+            hdc,
+            self.report_close_btn_rect,
+            mul_div(8, dpi, 96),
+            c_bg,
+            pal.border_subtle,
+        );
+        draw_icon_close(
+            hdc,
+            self.report_close_btn_rect,
+            pal.text_secondary,
+            self.icon_stroke_w(),
+        );
+
+        let lbl_h = mul_div(18, dpi, 96);
+        let mut y = mul_div(52, dpi, 96);
+        let draw_lbl = |text: &str, lx: i32, ly: i32, lw: i32| {
+            let mut r = RECT {
+                left: lx,
+                top: ly,
+                right: lx + lw,
+                bottom: ly + lbl_h,
+            };
+            draw_text_line(
+                hdc,
+                text,
+                &mut r,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        };
+        let draw_box = |bx: i32, by: i32, bw: i32, bh: i32| {
+            draw_round_box(
+                hdc,
+                RECT {
+                    left: bx,
+                    top: by,
+                    right: bx + bw,
+                    bottom: by + bh,
+                },
+                mul_div(8, dpi, 96),
+                pal.bg_input,
+                pal.border_subtle,
+            );
+        };
+
+        let title_h = mul_div(26, dpi, 96);
+        draw_lbl("Short title", pad, y, inner_w);
+        y += lbl_h + mul_div(2, dpi, 96);
+        draw_box(pad, y, inner_w, title_h);
+        y += title_h + gap;
+
+        let multi_h = mul_div(56, dpi, 96);
+        draw_lbl("Steps to reproduce", pad, y, inner_w);
+        y += lbl_h + mul_div(2, dpi, 96);
+        draw_box(pad, y, inner_w, multi_h);
+        y += multi_h + gap;
+
+        draw_lbl("Expected result", pad, y, half_w);
+        draw_lbl("Actual result", pad + half_w + gap, y, half_w);
+        y += lbl_h + mul_div(2, dpi, 96);
+        draw_box(pad, y, half_w, multi_h);
+        draw_box(pad + half_w + gap, y, half_w, multi_h);
+        y += multi_h + gap;
+
+        let btn_h = mul_div(34, dpi, 96);
+        let footer_h = btn_h + mul_div(42, dpi, 96);
+        let preview_h = ((client_rc.bottom - client_rc.top) - y - lbl_h - footer_h - gap)
+            .max(mul_div(110, dpi, 96));
+        draw_lbl(
+            "Preview (editable — copied and sent verbatim, no browsing history/URLs/cookies/logs)",
+            pad,
+            y,
+            inner_w,
+        );
+        y += lbl_h + mul_div(2, dpi, 96);
+        draw_box(pad, y, inner_w, preview_h);
+
+        let copy_bg = if self.report_pressed_btn == 1 {
+            pal.bg_btn_pressed
+        } else if self.report_hover_btn == 1 {
+            pal.bg_btn_hover
+        } else {
+            pal.bg_tab_idle
+        };
+        draw_round_box(
+            hdc,
+            self.report_copy_btn_rect,
+            mul_div(8, dpi, 96),
+            copy_bg,
+            pal.border_subtle,
+        );
+        let mut cr = self.report_copy_btn_rect;
+        draw_text_line(
+            hdc,
+            "Copy report",
+            &mut cr,
+            self.fonts.ui_font,
+            pal.text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let open_bg = if self.report_pressed_btn == 2 {
+            pal.bg_btn_pressed
+        } else if self.report_hover_btn == 2 {
+            pal.bg_btn_hover
+        } else {
+            pal.accent_subtle
+        };
+        draw_round_box(
+            hdc,
+            self.report_open_btn_rect,
+            mul_div(8, dpi, 96),
+            open_bg,
+            pal.accent,
+        );
+        let mut or = self.report_open_btn_rect;
+        draw_text_line(
+            hdc,
+            "Open GitHub issue draft",
+            &mut or,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        if let Some(msg) = &self.report_status_msg {
+            let mut sr = RECT {
+                left: pad,
+                top: self.report_copy_btn_rect.bottom + mul_div(6, dpi, 96),
+                right: client_rc.right - pad,
+                bottom: client_rc.bottom - mul_div(6, dpi, 96),
+            };
+            draw_text_line(
+                hdc,
+                msg,
+                &mut sr,
+                self.fonts.small_font,
+                pal.accent,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn help_submenu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp };
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(3),
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_invalid() && !app_ptr.is_null() {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    (*app_ptr).paint_help_submenu_popup(hdc, rc);
+                }
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                if !app.help_submenu_hover {
+                    app.help_submenu_hover = true;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                app.help_submenu_pressed = true;
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                app.help_submenu_pressed = false;
+                app.open_report_issue_dialog();
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn report_issue_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let app_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut BrowserApp };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_CTLCOLOREDIT => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let pal = app.palette();
+                let hdc = HDC(wparam.0 as *mut _);
+                unsafe {
+                    SetTextColor(hdc, pal.text_primary);
+                    SetBkColor(hdc, pal.bg_input);
+                }
+                if app.report_edit_brush.is_invalid() || app.report_edit_brush_col != pal.bg_input {
+                    if !app.report_edit_brush.is_invalid() {
+                        unsafe {
+                            let _ = DeleteObject(HGDIOBJ(app.report_edit_brush.0));
+                        }
+                    }
+                    app.report_edit_brush = unsafe { CreateSolidBrush(pal.bg_input) };
+                    app.report_edit_brush_col = pal.bg_input;
+                }
+                return LRESULT(app.report_edit_brush.0 as isize);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_COMMAND => {
+            if !app_ptr.is_null() {
+                let ctrl_id = wparam.0 & 0xFFFF;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                if code == EN_CHANGE_CODE {
+                    unsafe {
+                        (*app_ptr).on_report_field_changed(ctrl_id);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_invalid() && !app_ptr.is_null() {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    (*app_ptr).paint_report_issue_window(hdc, rc);
+                }
+            }
+            unsafe {
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                let hov = if pt_in_rect(app.report_copy_btn_rect, pt) {
+                    1
+                } else if pt_in_rect(app.report_open_btn_rect, pt) {
+                    2
+                } else if pt_in_rect(app.report_close_btn_rect, pt) {
+                    3
+                } else {
+                    0
+                };
+                if hov != app.report_hover_btn {
+                    app.report_hover_btn = hov;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                app.report_pressed_btn = if pt_in_rect(app.report_copy_btn_rect, pt) {
+                    1
+                } else if pt_in_rect(app.report_open_btn_rect, pt) {
+                    2
+                } else if pt_in_rect(app.report_close_btn_rect, pt) {
+                    3
+                } else {
+                    0
+                };
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                let pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i16 as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+                };
+                app.report_pressed_btn = 0;
+                if pt_in_rect(app.report_copy_btn_rect, pt) {
+                    app.copy_report_issue_to_clipboard();
+                } else if pt_in_rect(app.report_open_btn_rect, pt) {
+                    app.open_report_issue_in_github();
+                } else if pt_in_rect(app.report_close_btn_rect, pt) {
+                    app.close_report_issue_dialog();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if !app_ptr.is_null() && wparam.0 as u16 == VK_ESCAPE.0 {
+                unsafe {
+                    (*app_ptr).close_report_issue_dialog();
+                }
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLOSE => {
+            if !app_ptr.is_null() {
+                unsafe {
+                    (*app_ptr).close_report_issue_dialog();
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
 const BROWSER_MENU_POPUP_CLASS: PCWSTR = w!("KitbwBrowserMenuPopup");
 const BROWSER_MENU_POPUP_W: i32 = 264;
 const BROWSER_MENU_POPUP_ROW_H: i32 = 42;
@@ -28266,6 +29602,7 @@ impl BrowserApp {
             ("Downloads", "Ctrl+J"),
             ("Settings", "Ctrl+,"),
             ("Tab & Memory", "Ctrl+Shift+M"),
+            ("Help", "›"),
         ];
 
         for (idx, (label, shortcut)) in items.iter().enumerate() {
@@ -28310,7 +29647,8 @@ impl BrowserApp {
                 1 => draw_icon_history(hdc, icon_rc, icon_col, icon_stroke),
                 2 => draw_icon_download(hdc, icon_rc, icon_col, icon_stroke),
                 3 => draw_icon_settings(hdc, icon_rc, icon_col, icon_stroke),
-                _ => draw_icon_search(hdc, icon_rc, icon_col, icon_stroke),
+                4 => draw_icon_search(hdc, icon_rc, icon_col, icon_stroke),
+                _ => draw_icon_help(hdc, icon_rc, icon_col, icon_stroke),
             }
 
             let sc_w = mul_div(78, dpi, 96);
@@ -28389,6 +29727,11 @@ unsafe extern "system" fn browser_menu_wnd_proc(
                     app.browser_menu_hover = hov;
                     if let Some(i) = hov {
                         app.browser_menu_focused_item = i;
+                        if i == 5 {
+                            app.open_help_submenu();
+                        } else {
+                            app.close_help_submenu();
+                        }
                     }
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -29488,5 +30831,86 @@ mod tests {
         let capped = compute_address_suggestions("kit", &[], &many);
         assert_eq!(capped.len(), MAX_ADDRESS_SUGGESTIONS);
         assert!(compute_address_suggestions("   ", &bookmarks, &many).is_empty());
+    }
+
+    fn apply_ctrl_bs(text: &str, sel_start: usize, sel_end: usize) -> (String, usize) {
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        match ctrl_backspace_edit_range(&units, sel_start, sel_end) {
+            Some((s, e)) => {
+                units.drain(s..e);
+                (String::from_utf16_lossy(&units), s)
+            }
+            None => (text.to_string(), sel_start.min(sel_end).min(units.len())),
+        }
+    }
+
+    #[test]
+    fn ctrl_backspace_deletes_words_urls_turkish_and_selection_cleanly() {
+        // Empty field and start of line leave text intact
+        assert_eq!(apply_ctrl_bs("", 0, 0), ("".to_string(), 0));
+        assert_eq!(apply_ctrl_bs("hello", 0, 0), ("hello".to_string(), 0));
+        assert_eq!(
+            apply_ctrl_bs("line1\r\nline2", 7, 7),
+            ("line1\r\nline2".to_string(), 7)
+        );
+
+        // Selection deletion
+        assert_eq!(
+            apply_ctrl_bs("hello world", 2, 7),
+            ("heorld".to_string(), 2)
+        );
+
+        // Turkish characters, spaces, and punctuation
+        let tr = "İstanbul güzel şehir  ";
+        let tr_len = tr.encode_utf16().count();
+        let (s1, c1) = apply_ctrl_bs(tr, tr_len, tr_len);
+        assert_eq!(s1, "İstanbul güzel ");
+        assert_eq!(c1, "İstanbul güzel ".encode_utf16().count());
+        let (s2, _) = apply_ctrl_bs(&s1, c1, c1);
+        assert_eq!(s2, "İstanbul ");
+
+        // URL segment deletion in address bar
+        let mut url = "https://example.com/docs?q=test".to_string();
+        let mut caret = url.encode_utf16().count();
+        for expected in [
+            "https://example.com/docs?q=",
+            "https://example.com/docs?q",
+            "https://example.com/docs?",
+            "https://example.com/docs",
+            "https://example.com/",
+            "https://example.com",
+            "https://example.",
+            "https://example",
+            "https://",
+            "https",
+            "",
+        ] {
+            (url, caret) = apply_ctrl_bs(&url, caret, caret);
+            assert_eq!(url, expected);
+            assert_eq!(caret, expected.encode_utf16().count());
+        }
+    }
+
+    #[test]
+    fn issue_report_preview_and_url_exclude_sensitive_data() {
+        let preview = build_issue_report_preview(
+            "Crash on tab",
+            "1. Open tab\n2. Click",
+            "Works",
+            "Fails",
+            "1.4.3",
+            "Windows (Build 26100.1)",
+            "131.0.2903.51",
+        );
+        assert!(preview.contains("Title: Crash on tab"));
+        assert!(preview.contains("- KitBrowser: 1.4.3"));
+        assert!(preview.contains("- Windows: Windows (Build 26100.1)"));
+        assert!(preview.contains("- WebView2 Runtime: 131.0.2903.51"));
+        assert!(!preview.contains("http://"));
+        assert!(!preview.contains("AppData"));
+        assert_eq!(
+            GITHUB_NEW_ISSUE_URL,
+            "https://github.com/luqisdev/KitBrowser/issues/new"
+        );
     }
 }

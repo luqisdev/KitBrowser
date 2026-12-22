@@ -1,6 +1,6 @@
 [package]
 name = "kitbw"
-version = "1.4.2"
+version = "1.4.3"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "KitBrowser: low-memory Win32 + WebView2 browser for Windows x64 (GPL-3.0-only with Section 7 WebView2Loader.dll permission)"
@@ -22,6 +22,7 @@ features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
