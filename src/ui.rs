@@ -102,9 +102,6 @@ const ID_EDIT_DL_SAVE_AS_PATH: usize = 1008;
 const ID_EDIT_SETTINGS_SEARCH: usize = 1009;
 const ID_EDIT_REPORT_TITLE: usize = 1010;
 const ID_EDIT_REPORT_STEPS: usize = 1011;
-const ID_EDIT_REPORT_EXPECTED: usize = 1012;
-const ID_EDIT_REPORT_ACTUAL: usize = 1013;
-const ID_EDIT_REPORT_PREVIEW: usize = 1014;
 
 const BOOKMARK_PANEL_VISIBLE_ROWS: usize = 4;
 const HISTORY_PANEL_VISIBLE_ROWS: usize = 4;
@@ -831,24 +828,19 @@ pub struct BrowserApp {
     report_issue_class_registered: bool,
     report_title_edit: HWND,
     report_steps_edit: HWND,
-    report_expected_edit: HWND,
-    report_actual_edit: HWND,
-    report_preview_edit: HWND,
     report_edit_brush: HBRUSH,
     report_edit_brush_col: COLORREF,
+    report_send_btn_rect: RECT,
     report_copy_btn_rect: RECT,
     report_open_btn_rect: RECT,
     report_close_btn_rect: RECT,
     report_hover_btn: u8,
     report_pressed_btn: u8,
+    report_sending: bool,
+    report_send_result: std::sync::Arc<std::sync::Mutex<Option<Result<u16, String>>>>,
     report_status_msg: Option<String>,
-    report_syncing_preview: bool,
-    report_preview_custom: bool,
     report_draft_title: String,
     report_draft_steps: String,
-    report_draft_expected: String,
-    report_draft_actual: String,
-    report_draft_preview: String,
     report_diag_kitbw: String,
     report_diag_win: String,
     report_diag_wv2: String,
@@ -1352,24 +1344,19 @@ impl BrowserApp {
             report_issue_class_registered: false,
             report_title_edit: HWND::default(),
             report_steps_edit: HWND::default(),
-            report_expected_edit: HWND::default(),
-            report_actual_edit: HWND::default(),
-            report_preview_edit: HWND::default(),
             report_edit_brush: HBRUSH::default(),
             report_edit_brush_col: COLORREF(0),
+            report_send_btn_rect: RECT::default(),
             report_copy_btn_rect: RECT::default(),
             report_open_btn_rect: RECT::default(),
             report_close_btn_rect: RECT::default(),
             report_hover_btn: 0,
             report_pressed_btn: 0,
+            report_sending: false,
+            report_send_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             report_status_msg: None,
-            report_syncing_preview: false,
-            report_preview_custom: false,
             report_draft_title: String::new(),
             report_draft_steps: String::new(),
-            report_draft_expected: String::new(),
-            report_draft_actual: String::new(),
-            report_draft_preview: String::new(),
             report_diag_kitbw: String::new(),
             report_diag_win: String::new(),
             report_diag_wv2: String::new(),
@@ -10786,9 +10773,18 @@ impl BrowserApp {
                 WebViewEvent::WebMessageReceived {
                     tab_id,
                     epoch,
+                    source,
                     message,
                 } => {
                     if tab_id != self.tabs.active_tab_id() || epoch != self.tabs.current_epoch() {
+                        continue;
+                    }
+                    let active_tab = self.tabs.active_tab();
+                    if !Self::web_message_source_matches_tab(
+                        &source,
+                        active_tab.committed_url.as_deref(),
+                        active_tab.target_url(),
+                    ) {
                         continue;
                     }
                     if let Some(rest) = message.strip_prefix("KITBW_SCROLL:") {
@@ -10824,6 +10820,8 @@ impl BrowserApp {
                         if let (Some(t_s), Some(p_s), Some(key_enc), Some(url_s)) =
                             (parts.next(), parts.next(), parts.next(), parts.next())
                             && let Ok(cur_t) = t_s.parse::<f64>()
+                            && cur_t.is_finite()
+                            && cur_t >= 0.0
                         {
                             let was_playing = p_s == "1";
                             let key = percent_decode_simple(key_enc);
@@ -24301,6 +24299,26 @@ impl BrowserApp {
         ))
     }
 
+    fn web_message_source_matches_tab(
+        source_url: &str,
+        tab_committed_url: Option<&str>,
+        tab_url: Option<&str>,
+    ) -> bool {
+        let Some(src_origin) = Self::url_origin_key(source_url.trim()) else {
+            return false;
+        };
+        if !src_origin.starts_with("http://") && !src_origin.starts_with("https://") {
+            return false;
+        }
+        let Some(expected_url) = tab_committed_url.or(tab_url) else {
+            return false;
+        };
+        let Some(tab_origin) = Self::url_origin_key(expected_url.trim()) else {
+            return false;
+        };
+        src_origin == tab_origin
+    }
+
     pub fn apply_site_zoom_for_url(&self, url: &str) {
         let Some(live) = self.webview_host.live_controller() else {
             return;
@@ -28498,39 +28516,76 @@ fn collect_report_diagnostics() -> (String, String, String) {
     )
 }
 
+const DEFAULT_REPORT_ENDPOINT_URL: Option<&str> =
+    Some("https://kitbrowser-report.halilcemre03.workers.dev/report");
+const WM_APP_REPORT_SEND_DONE: u32 = WM_USER + 42;
+
+fn resolve_report_endpoint_url() -> Option<String> {
+    if let Ok(override_url) = std::env::var("KITBW_REPORT_ENDPOINT_URL") {
+        let trimmed = override_url.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    DEFAULT_REPORT_ENDPOINT_URL.map(str::to_string)
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn build_issue_report_preview(
     title: &str,
-    steps: &str,
-    expected: &str,
-    actual: &str,
+    details: &str,
     kitbw_ver: &str,
     win_build: &str,
     wv2_ver: &str,
 ) -> String {
     let t = title.trim();
-    let s = if steps.trim().is_empty() {
-        "1. \n2. ".to_string()
+    let d = if details.trim().is_empty() {
+        "(describe what happened)".to_string()
     } else {
-        steps.trim().replace("\r\n", "\n")
-    };
-    let e = if expected.trim().is_empty() {
-        "(describe expected behavior)".to_string()
-    } else {
-        expected.trim().replace("\r\n", "\n")
-    };
-    let a = if actual.trim().is_empty() {
-        "(describe actual behavior)".to_string()
-    } else {
-        actual.trim().replace("\r\n", "\n")
+        details.trim().replace("\r\n", "\n")
     };
     let mut out = String::new();
     if !t.is_empty() {
         out.push_str(&format!("Title: {t}\n\n"));
     }
     out.push_str(&format!(
-        "## Steps to reproduce\n{s}\n\n## Expected result\n{e}\n\n## Actual result\n{a}\n\n## Environment\n- KitBrowser: {kitbw_ver}\n- Windows: {win_build}\n- WebView2 Runtime: {wv2_ver}"
+        "{d}\n\nEnvironment:\n- KitBrowser: {kitbw_ver}\n- Windows: {win_build}\n- WebView2 Runtime: {wv2_ver}"
     ));
     out.replace('\n', "\r\n")
+}
+
+fn build_issue_report_json(
+    title: &str,
+    details: &str,
+    kitbw_ver: &str,
+    win_build: &str,
+    wv2_ver: &str,
+) -> String {
+    format!(
+        "{{\"title\":{},\"details\":{},\"kitbrowser_version\":{},\"windows_build\":{},\"webview2_version\":{},\"source\":\"kitbrowser-app\"}}",
+        json_escape_str(title.trim()),
+        json_escape_str(&details.trim().replace("\r\n", "\n")),
+        json_escape_str(kitbw_ver.trim()),
+        json_escape_str(win_build.trim()),
+        json_escape_str(wv2_ver.trim()),
+    )
 }
 
 const GITHUB_NEW_ISSUE_URL: &str = "https://github.com/luqisdev/KitBrowser/issues/new";
@@ -28726,17 +28781,6 @@ impl BrowserApp {
             self.report_diag_win = wb;
             self.report_diag_wv2 = wv;
         }
-        if !self.report_preview_custom && self.report_draft_preview.is_empty() {
-            self.report_draft_preview = build_issue_report_preview(
-                &self.report_draft_title,
-                &self.report_draft_steps,
-                &self.report_draft_expected,
-                &self.report_draft_actual,
-                &self.report_diag_kitbw,
-                &self.report_diag_win,
-                &self.report_diag_wv2,
-            );
-        }
         self.report_status_msg = None;
 
         if self.report_issue_hwnd.is_invalid() {
@@ -28763,8 +28807,8 @@ impl BrowserApp {
             let main_w = (main_rc.right - main_rc.left).max(320);
             let main_h = (main_rc.bottom - main_rc.top).max(360);
             let margin = mul_div(24, dpi, 96);
-            let dlg_w = mul_div(620, dpi, 96).min((main_w - margin).max(320));
-            let dlg_h = mul_div(640, dpi, 96).min((main_h - margin).max(360));
+            let dlg_w = mul_div(520, dpi, 96).min((main_w - margin).max(320));
+            let dlg_h = mul_div(460, dpi, 96).min((main_h - margin).max(340));
             let dlg_x = main_rc.left + ((main_rc.right - main_rc.left) - dlg_w) / 2;
             let dlg_y = main_rc.top + ((main_rc.bottom - main_rc.top) - dlg_h) / 2;
             let dlg = unsafe {
@@ -28789,6 +28833,20 @@ impl BrowserApp {
             }
             unsafe {
                 SetWindowLongPtrW(dlg, GWLP_USERDATA, (self as *mut BrowserApp) as isize);
+                let dark: i32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    dlg,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&raw const dark).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+                let corner_pref: u32 = 2; // DWMWCP_ROUND
+                let _ = DwmSetWindowAttribute(
+                    dlg,
+                    windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(33),
+                    (&raw const corner_pref).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
             }
             self.report_issue_hwnd = dlg;
 
@@ -28835,18 +28893,10 @@ impl BrowserApp {
             };
             self.report_title_edit = mk_edit(ID_EDIT_REPORT_TITLE, false);
             self.report_steps_edit = mk_edit(ID_EDIT_REPORT_STEPS, true);
-            self.report_expected_edit = mk_edit(ID_EDIT_REPORT_EXPECTED, true);
-            self.report_actual_edit = mk_edit(ID_EDIT_REPORT_ACTUAL, true);
-            self.report_preview_edit = mk_edit(ID_EDIT_REPORT_PREVIEW, true);
         }
 
-        self.report_syncing_preview = true;
         set_edit_window_text(self.report_title_edit, &self.report_draft_title);
         set_edit_window_text(self.report_steps_edit, &self.report_draft_steps);
-        set_edit_window_text(self.report_expected_edit, &self.report_draft_expected);
-        set_edit_window_text(self.report_actual_edit, &self.report_draft_actual);
-        set_edit_window_text(self.report_preview_edit, &self.report_draft_preview);
-        self.report_syncing_preview = false;
 
         let dpi = self.layout.dpi.max(96) as i32;
         let mut main_rc = RECT::default();
@@ -28856,8 +28906,8 @@ impl BrowserApp {
         let main_w = (main_rc.right - main_rc.left).max(320);
         let main_h = (main_rc.bottom - main_rc.top).max(360);
         let margin = mul_div(24, dpi, 96);
-        let dlg_w = mul_div(620, dpi, 96).min((main_w - margin).max(320));
-        let dlg_h = mul_div(640, dpi, 96).min((main_h - margin).max(360));
+        let dlg_w = mul_div(520, dpi, 96).min((main_w - margin).max(320));
+        let dlg_h = mul_div(460, dpi, 96).min((main_h - margin).max(340));
         let dlg_x = main_rc.left + ((main_rc.right - main_rc.left) - dlg_w) / 2;
         let dlg_y = main_rc.top + ((main_rc.bottom - main_rc.top) - dlg_h) / 2;
         unsafe {
@@ -28893,19 +28943,17 @@ impl BrowserApp {
             let _ = GetClientRect(self.report_issue_hwnd, &mut rc);
         }
         let dpi = self.layout.dpi.max(96) as i32;
-        let pad = mul_div(18, dpi, 96);
+        let pad = mul_div(20, dpi, 96);
         let w = (rc.right - rc.left).max(200);
         let inner_w = w - pad * 2;
+        let hdr_h = mul_div(52, dpi, 96);
         let close_sz = mul_div(28, dpi, 96);
         self.report_close_btn_rect = RECT {
             left: w - pad - close_sz,
-            top: mul_div(12, dpi, 96),
+            top: (hdr_h - close_sz) / 2,
             right: w - pad,
-            bottom: mul_div(12, dpi, 96) + close_sz,
+            bottom: (hdr_h - close_sz) / 2 + close_sz,
         };
-        let mut y = mul_div(52, dpi, 96);
-        let lbl_h = mul_div(18, dpi, 96);
-        let gap = mul_div(8, dpi, 96);
         let pos_edit = |e: HWND, x: i32, ey: i32, ew: i32, eh: i32| {
             if !e.is_invalid() {
                 unsafe {
@@ -28913,81 +28961,69 @@ impl BrowserApp {
                 }
             }
         };
-        let title_h = mul_div(26, dpi, 96);
-        y += lbl_h + mul_div(2, dpi, 96);
+
+        let mut y = hdr_h + mul_div(14, dpi, 96);
+        let lbl_h = mul_div(18, dpi, 96);
+        let gap = mul_div(12, dpi, 96);
+        let title_h = mul_div(34, dpi, 96);
+        y += lbl_h + mul_div(4, dpi, 96);
         pos_edit(
             self.report_title_edit,
-            pad + 6,
-            y + 3,
-            inner_w - 12,
-            title_h - 6,
+            pad + mul_div(10, dpi, 96),
+            y + mul_div(7, dpi, 96),
+            inner_w - mul_div(20, dpi, 96),
+            title_h - mul_div(14, dpi, 96),
         );
         y += title_h + gap;
 
-        let multi_h = mul_div(56, dpi, 96);
-        y += lbl_h + mul_div(2, dpi, 96);
+        let diag_h = mul_div(48, dpi, 96);
+        let footer_h = mul_div(74, dpi, 96);
+        let details_h = ((rc.bottom - rc.top)
+            - y
+            - lbl_h
+            - mul_div(4, dpi, 96)
+            - gap
+            - diag_h
+            - gap
+            - footer_h)
+            .max(mul_div(88, dpi, 96));
+        y += lbl_h + mul_div(4, dpi, 96);
         pos_edit(
             self.report_steps_edit,
-            pad + 6,
-            y + 4,
-            inner_w - 12,
-            multi_h - 8,
+            pad + mul_div(10, dpi, 96),
+            y + mul_div(8, dpi, 96),
+            inner_w - mul_div(20, dpi, 96),
+            details_h - mul_div(16, dpi, 96),
         );
-        y += multi_h + gap;
-
-        let half_w = (inner_w - gap) / 2;
-        y += lbl_h + mul_div(2, dpi, 96);
-        pos_edit(
-            self.report_expected_edit,
-            pad + 6,
-            y + 4,
-            half_w - 12,
-            multi_h - 8,
-        );
-        pos_edit(
-            self.report_actual_edit,
-            pad + half_w + gap + 6,
-            y + 4,
-            half_w - 12,
-            multi_h - 8,
-        );
-        y += multi_h + gap;
 
         let btn_h = mul_div(34, dpi, 96);
-        let footer_h = btn_h + mul_div(42, dpi, 96);
-        let preview_h =
-            ((rc.bottom - rc.top) - y - lbl_h - footer_h - gap).max(mul_div(110, dpi, 96));
-        y += lbl_h + mul_div(2, dpi, 96);
-        pos_edit(
-            self.report_preview_edit,
-            pad + 6,
-            y + 4,
-            inner_w - 12,
-            preview_h - 8,
-        );
-        y += preview_h + mul_div(12, dpi, 96);
-
-        let avail_btn_w = (w - pad * 2 - gap).max(200);
-        let copy_w = mul_div(132, dpi, 96).min((avail_btn_w * 40) / 100);
-        let open_w = mul_div(200, dpi, 96).min(avail_btn_w - copy_w);
-        self.report_copy_btn_rect = RECT {
+        let btn_y = (rc.bottom - rc.top) - footer_h + mul_div(12, dpi, 96);
+        let btn_gap = mul_div(8, dpi, 96);
+        let avail_w = (w - pad * 2 - btn_gap * 2).max(180);
+        let send_w = mul_div(126, dpi, 96).min((avail_w * 38) / 100);
+        let copy_w = mul_div(116, dpi, 96).min((avail_w * 35) / 100);
+        let open_w = mul_div(88, dpi, 96).min(avail_w - send_w - copy_w);
+        self.report_send_btn_rect = RECT {
             left: pad,
-            top: y,
-            right: pad + copy_w,
-            bottom: y + btn_h,
+            top: btn_y,
+            right: pad + send_w,
+            bottom: btn_y + btn_h,
+        };
+        self.report_copy_btn_rect = RECT {
+            left: self.report_send_btn_rect.right + btn_gap,
+            top: btn_y,
+            right: self.report_send_btn_rect.right + btn_gap + copy_w,
+            bottom: btn_y + btn_h,
         };
         self.report_open_btn_rect = RECT {
-            left: pad + copy_w + mul_div(10, dpi, 96),
-            top: y,
-            right: pad + copy_w + mul_div(10, dpi, 96) + open_w,
-            bottom: y + btn_h,
+            left: self.report_copy_btn_rect.right + btn_gap,
+            top: btn_y,
+            right: self.report_copy_btn_rect.right + btn_gap + open_w,
+            bottom: btn_y + btn_h,
         };
     }
 
     fn on_report_field_changed(&mut self, control_id: usize) {
-        if self.report_syncing_preview {
-            return;
-        }
         match control_id {
             ID_EDIT_REPORT_TITLE => {
                 self.report_draft_title = get_edit_window_text(self.report_title_edit);
@@ -28995,41 +29031,27 @@ impl BrowserApp {
             ID_EDIT_REPORT_STEPS => {
                 self.report_draft_steps = get_edit_window_text(self.report_steps_edit);
             }
-            ID_EDIT_REPORT_EXPECTED => {
-                self.report_draft_expected = get_edit_window_text(self.report_expected_edit);
-            }
-            ID_EDIT_REPORT_ACTUAL => {
-                self.report_draft_actual = get_edit_window_text(self.report_actual_edit);
-            }
-            ID_EDIT_REPORT_PREVIEW => {
-                self.report_draft_preview = get_edit_window_text(self.report_preview_edit);
-                self.report_preview_custom = true;
-                return;
-            }
-            _ => return,
-        }
-        if !self.report_preview_custom {
-            self.report_draft_preview = build_issue_report_preview(
-                &self.report_draft_title,
-                &self.report_draft_steps,
-                &self.report_draft_expected,
-                &self.report_draft_actual,
-                &self.report_diag_kitbw,
-                &self.report_diag_win,
-                &self.report_diag_wv2,
-            );
-            self.report_syncing_preview = true;
-            set_edit_window_text(self.report_preview_edit, &self.report_draft_preview);
-            self.report_syncing_preview = false;
+            _ => {}
         }
     }
 
+    fn current_report_text(&mut self) -> String {
+        self.report_draft_title = get_edit_window_text(self.report_title_edit);
+        self.report_draft_steps = get_edit_window_text(self.report_steps_edit);
+        build_issue_report_preview(
+            &self.report_draft_title,
+            &self.report_draft_steps,
+            &self.report_diag_kitbw,
+            &self.report_diag_win,
+            &self.report_diag_wv2,
+        )
+    }
+
     fn copy_report_issue_to_clipboard(&mut self) {
-        let exact = get_edit_window_text(self.report_preview_edit);
-        self.report_draft_preview = exact.clone();
-        let ok = copy_text_to_clipboard(self.report_issue_hwnd, &exact);
+        let text = self.current_report_text();
+        let ok = copy_text_to_clipboard(self.report_issue_hwnd, &text);
         self.report_status_msg = Some(if ok {
-            "Copied exact preview to clipboard.".to_string()
+            "Copied report to clipboard.".to_string()
         } else {
             "Unable to access clipboard.".to_string()
         });
@@ -29038,11 +29060,93 @@ impl BrowserApp {
         }
     }
 
+    fn send_report_issue(&mut self) {
+        if self.report_sending {
+            return;
+        }
+        self.report_draft_title = get_edit_window_text(self.report_title_edit);
+        self.report_draft_steps = get_edit_window_text(self.report_steps_edit);
+        if self.report_draft_title.trim().is_empty() && self.report_draft_steps.trim().is_empty() {
+            self.report_status_msg = Some("Please enter a title or short description.".to_string());
+            unsafe {
+                let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+            }
+            return;
+        }
+        let Some(endpoint) = resolve_report_endpoint_url() else {
+            let text = self.current_report_text();
+            let _ = copy_text_to_clipboard(self.report_issue_hwnd, &text);
+            self.report_status_msg =
+                Some("Direct relay not configured yet — copied report to clipboard.".to_string());
+            unsafe {
+                let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+            }
+            return;
+        };
+        let payload = build_issue_report_json(
+            &self.report_draft_title,
+            &self.report_draft_steps,
+            &self.report_diag_kitbw,
+            &self.report_diag_win,
+            &self.report_diag_wv2,
+        );
+        self.report_sending = true;
+        self.report_status_msg = Some("Sending report...".to_string());
+        unsafe {
+            let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+        }
+        let result_slot = self.report_send_result.clone();
+        let hwnd_val = self.report_issue_hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let res = crate::updater::post_json_to_endpoint(&endpoint, &payload);
+            if let Ok(mut guard) = result_slot.lock() {
+                *guard = Some(res);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_val as *mut _)),
+                    WM_APP_REPORT_SEND_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_report_send_done(&mut self) {
+        self.report_sending = false;
+        let res = self
+            .report_send_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        match res {
+            Some(Ok(_)) => {
+                self.report_status_msg = Some("Report sent! Thank you.".to_string());
+                self.report_draft_title.clear();
+                self.report_draft_steps.clear();
+                set_edit_window_text(self.report_title_edit, "");
+                set_edit_window_text(self.report_steps_edit, "");
+            }
+            Some(Err(err)) => {
+                let text = self.current_report_text();
+                let _ = copy_text_to_clipboard(self.report_issue_hwnd, &text);
+                self.report_status_msg = Some(format!(
+                    "Could not send ({err}) — copied report to clipboard."
+                ));
+            }
+            None => {
+                self.report_status_msg = Some("Report send status unavailable.".to_string());
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.report_issue_hwnd), None, false);
+        }
+    }
+
     fn open_report_issue_in_github(&mut self) {
-        let title = get_edit_window_text(self.report_title_edit);
-        let preview = get_edit_window_text(self.report_preview_edit);
-        self.report_draft_title = title;
-        self.report_draft_preview = preview;
+        self.report_draft_title = get_edit_window_text(self.report_title_edit);
+        self.report_draft_steps = get_edit_window_text(self.report_steps_edit);
         self.create_new_tab();
         self.submit_input(GITHUB_NEW_ISSUE_URL, false);
         self.report_status_msg = Some(
@@ -29066,20 +29170,72 @@ impl BrowserApp {
     fn paint_report_issue_window(&self, hdc: HDC, client_rc: RECT) {
         let pal = self.palette();
         let dpi = self.layout.dpi.max(96) as i32;
-        let pad = mul_div(18, dpi, 96);
-        let gap = mul_div(8, dpi, 96);
+        let pad = mul_div(20, dpi, 96);
         let w = client_rc.right - client_rc.left;
         let inner_w = w - pad * 2;
-        let half_w = (inner_w - gap) / 2;
-        fill_solid_rect(hdc, client_rc, pal.bg_tab_strip);
+        let hdr_h = mul_div(52, dpi, 96);
+        let footer_h = mul_div(74, dpi, 96);
+        let footer_top = client_rc.bottom - footer_h;
+
+        fill_solid_rect(hdc, client_rc, pal.bg_canvas);
+        fill_solid_rect(
+            hdc,
+            RECT {
+                left: 0,
+                top: 0,
+                right: client_rc.right,
+                bottom: hdr_h,
+            },
+            pal.bg_nav_bar,
+        );
+        fill_solid_rect(
+            hdc,
+            RECT {
+                left: 0,
+                top: hdr_h - 1,
+                right: client_rc.right,
+                bottom: hdr_h,
+            },
+            pal.border_subtle,
+        );
+        fill_solid_rect(
+            hdc,
+            RECT {
+                left: 0,
+                top: footer_top,
+                right: client_rc.right,
+                bottom: client_rc.bottom,
+            },
+            pal.bg_nav_bar,
+        );
+        fill_solid_rect(
+            hdc,
+            RECT {
+                left: 0,
+                top: footer_top,
+                right: client_rc.right,
+                bottom: footer_top + 1,
+            },
+            pal.border_subtle,
+        );
+
         unsafe {
             SetBkMode(hdc, TRANSPARENT);
         }
-        let mut hdr_rc = RECT {
+        let mark_sz = mul_div(22, dpi, 96);
+        let mark_rc = RECT {
             left: pad,
-            top: mul_div(12, dpi, 96),
-            right: self.report_close_btn_rect.left - gap,
-            bottom: mul_div(42, dpi, 96),
+            top: (hdr_h - mark_sz) / 2,
+            right: pad + mark_sz,
+            bottom: (hdr_h - mark_sz) / 2 + mark_sz,
+        };
+        draw_kitbw_mark(hdc, mark_rc, pal);
+
+        let mut hdr_rc = RECT {
+            left: mark_rc.right + mul_div(10, dpi, 96),
+            top: 0,
+            right: self.report_close_btn_rect.left - mul_div(8, dpi, 96),
+            bottom: hdr_h,
         };
         draw_text_line(
             hdc,
@@ -29111,7 +29267,8 @@ impl BrowserApp {
         );
 
         let lbl_h = mul_div(18, dpi, 96);
-        let mut y = mul_div(52, dpi, 96);
+        let gap = mul_div(12, dpi, 96);
+        let mut y = hdr_h + mul_div(14, dpi, 96);
         let draw_lbl = |text: &str, lx: i32, ly: i32, lw: i32| {
             let mut r = RECT {
                 left: lx,
@@ -29128,7 +29285,8 @@ impl BrowserApp {
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
         };
-        let draw_box = |bx: i32, by: i32, bw: i32, bh: i32| {
+        let focused_hwnd = unsafe { GetFocus() };
+        let draw_box = |bx: i32, by: i32, bw: i32, bh: i32, active: bool| {
             draw_round_box(
                 hdc,
                 RECT {
@@ -29137,43 +29295,121 @@ impl BrowserApp {
                     right: bx + bw,
                     bottom: by + bh,
                 },
-                mul_div(8, dpi, 96),
+                mul_div(10, dpi, 96),
                 pal.bg_input,
-                pal.border_subtle,
+                if active {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
             );
         };
 
-        let title_h = mul_div(26, dpi, 96);
+        let title_h = mul_div(34, dpi, 96);
         draw_lbl("Short title", pad, y, inner_w);
-        y += lbl_h + mul_div(2, dpi, 96);
-        draw_box(pad, y, inner_w, title_h);
-        y += title_h + gap;
-
-        let multi_h = mul_div(56, dpi, 96);
-        draw_lbl("Steps to reproduce", pad, y, inner_w);
-        y += lbl_h + mul_div(2, dpi, 96);
-        draw_box(pad, y, inner_w, multi_h);
-        y += multi_h + gap;
-
-        draw_lbl("Expected result", pad, y, half_w);
-        draw_lbl("Actual result", pad + half_w + gap, y, half_w);
-        y += lbl_h + mul_div(2, dpi, 96);
-        draw_box(pad, y, half_w, multi_h);
-        draw_box(pad + half_w + gap, y, half_w, multi_h);
-        y += multi_h + gap;
-
-        let btn_h = mul_div(34, dpi, 96);
-        let footer_h = btn_h + mul_div(42, dpi, 96);
-        let preview_h = ((client_rc.bottom - client_rc.top) - y - lbl_h - footer_h - gap)
-            .max(mul_div(110, dpi, 96));
-        draw_lbl(
-            "Preview (editable — copied and sent verbatim, no browsing history/URLs/cookies/logs)",
+        y += lbl_h + mul_div(4, dpi, 96);
+        draw_box(
             pad,
             y,
             inner_w,
+            title_h,
+            focused_hwnd == self.report_title_edit,
         );
-        y += lbl_h + mul_div(2, dpi, 96);
-        draw_box(pad, y, inner_w, preview_h);
+        y += title_h + gap;
+
+        let diag_h = mul_div(48, dpi, 96);
+        let details_h =
+            (client_rc.bottom - y - lbl_h - mul_div(4, dpi, 96) - gap - diag_h - gap - footer_h)
+                .max(mul_div(88, dpi, 96));
+        draw_lbl("What happened?", pad, y, inner_w);
+        y += lbl_h + mul_div(4, dpi, 96);
+        draw_box(
+            pad,
+            y,
+            inner_w,
+            details_h,
+            focused_hwnd == self.report_steps_edit,
+        );
+        y += details_h + gap;
+
+        let diag_rc = RECT {
+            left: pad,
+            top: y,
+            right: pad + inner_w,
+            bottom: y + diag_h,
+        };
+        draw_round_box(
+            hdc,
+            diag_rc,
+            mul_div(10, dpi, 96),
+            pal.bg_tab_idle,
+            pal.border_subtle,
+        );
+        let diag_line = format!(
+            "KitBrowser {}  •  {}  •  WebView2 {}",
+            self.report_diag_kitbw, self.report_diag_win, self.report_diag_wv2
+        );
+        let mut d1 = RECT {
+            left: diag_rc.left + mul_div(12, dpi, 96),
+            top: diag_rc.top + mul_div(6, dpi, 96),
+            right: diag_rc.right - mul_div(12, dpi, 96),
+            bottom: diag_rc.top + mul_div(25, dpi, 96),
+        };
+        draw_text_line(
+            hdc,
+            &diag_line,
+            &mut d1,
+            self.fonts.small_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mut d2 = RECT {
+            left: diag_rc.left + mul_div(12, dpi, 96),
+            top: diag_rc.top + mul_div(24, dpi, 96),
+            right: diag_rc.right - mul_div(12, dpi, 96),
+            bottom: diag_rc.bottom - mul_div(5, dpi, 96),
+        };
+        draw_text_line(
+            hdc,
+            "No browsing history, URLs, cookies, or profile paths are included.",
+            &mut d2,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let send_bg = if self.report_pressed_btn == 4 {
+            pal.bg_btn_pressed
+        } else if self.report_hover_btn == 4 {
+            pal.accent_subtle
+        } else {
+            pal.accent
+        };
+        let send_text_col = if self.report_hover_btn == 4 || self.report_pressed_btn == 4 {
+            pal.text_primary
+        } else {
+            pal.bg_canvas
+        };
+        draw_round_box(
+            hdc,
+            self.report_send_btn_rect,
+            mul_div(8, dpi, 96),
+            send_bg,
+            pal.accent,
+        );
+        let mut sr_btn = self.report_send_btn_rect;
+        draw_text_line(
+            hdc,
+            if self.report_sending {
+                "Sending..."
+            } else {
+                "Send report"
+            },
+            &mut sr_btn,
+            self.fonts.ui_bold_font,
+            send_text_col,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
 
         let copy_bg = if self.report_pressed_btn == 1 {
             pal.bg_btn_pressed
@@ -29204,31 +29440,31 @@ impl BrowserApp {
         } else if self.report_hover_btn == 2 {
             pal.bg_btn_hover
         } else {
-            pal.accent_subtle
+            pal.bg_nav_bar
         };
         draw_round_box(
             hdc,
             self.report_open_btn_rect,
             mul_div(8, dpi, 96),
             open_bg,
-            pal.accent,
+            pal.border_subtle,
         );
         let mut or = self.report_open_btn_rect;
         draw_text_line(
             hdc,
-            "Open GitHub issue draft",
+            "GitHub",
             &mut or,
-            self.fonts.ui_bold_font,
-            pal.text_primary,
+            self.fonts.small_font,
+            pal.text_secondary,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
         if let Some(msg) = &self.report_status_msg {
             let mut sr = RECT {
                 left: pad,
-                top: self.report_copy_btn_rect.bottom + mul_div(6, dpi, 96),
+                top: self.report_send_btn_rect.bottom + mul_div(3, dpi, 96),
                 right: client_rc.right - pad,
-                bottom: client_rc.bottom - mul_div(6, dpi, 96),
+                bottom: client_rc.bottom - mul_div(3, dpi, 96),
             };
             draw_text_line(
                 hdc,
@@ -29367,7 +29603,9 @@ unsafe extern "system" fn report_issue_wnd_proc(
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
-                let hov = if pt_in_rect(app.report_copy_btn_rect, pt) {
+                let hov = if pt_in_rect(app.report_send_btn_rect, pt) {
+                    4
+                } else if pt_in_rect(app.report_copy_btn_rect, pt) {
                     1
                 } else if pt_in_rect(app.report_open_btn_rect, pt) {
                     2
@@ -29392,7 +29630,9 @@ unsafe extern "system" fn report_issue_wnd_proc(
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
-                app.report_pressed_btn = if pt_in_rect(app.report_copy_btn_rect, pt) {
+                app.report_pressed_btn = if pt_in_rect(app.report_send_btn_rect, pt) {
+                    4
+                } else if pt_in_rect(app.report_copy_btn_rect, pt) {
                     1
                 } else if pt_in_rect(app.report_open_btn_rect, pt) {
                     2
@@ -29415,12 +29655,22 @@ unsafe extern "system" fn report_issue_wnd_proc(
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
                 };
                 app.report_pressed_btn = 0;
-                if pt_in_rect(app.report_copy_btn_rect, pt) {
+                if pt_in_rect(app.report_send_btn_rect, pt) {
+                    app.send_report_issue();
+                } else if pt_in_rect(app.report_copy_btn_rect, pt) {
                     app.copy_report_issue_to_clipboard();
                 } else if pt_in_rect(app.report_open_btn_rect, pt) {
                     app.open_report_issue_in_github();
                 } else if pt_in_rect(app.report_close_btn_rect, pt) {
                     app.close_report_issue_dialog();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_APP_REPORT_SEND_DONE => {
+            if !app_ptr.is_null() {
+                unsafe {
+                    (*app_ptr).on_report_send_done();
                 }
             }
             LRESULT(0)
@@ -30896,21 +31146,68 @@ mod tests {
         let preview = build_issue_report_preview(
             "Crash on tab",
             "1. Open tab\n2. Click",
-            "Works",
-            "Fails",
             "1.4.3",
             "Windows (Build 26100.1)",
             "131.0.2903.51",
         );
         assert!(preview.contains("Title: Crash on tab"));
+        assert!(preview.contains("1. Open tab"));
         assert!(preview.contains("- KitBrowser: 1.4.3"));
         assert!(preview.contains("- Windows: Windows (Build 26100.1)"));
         assert!(preview.contains("- WebView2 Runtime: 131.0.2903.51"));
         assert!(!preview.contains("http://"));
         assert!(!preview.contains("AppData"));
+        let json = build_issue_report_json(
+            "Crash \"quote\"",
+            "Line 1\nLine 2",
+            "1.4.3",
+            "Windows (Build 26100.1)",
+            "131.0.2903.51",
+        );
+        assert!(json.contains("\"title\":\"Crash \\\"quote\\\"\""));
+        assert!(json.contains("\"details\":\"Line 1\\nLine 2\""));
         assert_eq!(
             GITHUB_NEW_ISSUE_URL,
             "https://github.com/luqisdev/KitBrowser/issues/new"
         );
+    }
+
+    #[test]
+    fn web_message_source_validation_rejects_cross_origin_and_non_http_sources() {
+        assert!(BrowserApp::web_message_source_matches_tab(
+            "https://Example.COM/watch?v=1",
+            Some("https://example.com/"),
+            None,
+        ));
+        assert!(BrowserApp::web_message_source_matches_tab(
+            "http://127.0.0.1:8080/page",
+            None,
+            Some("http://127.0.0.1:8080/other"),
+        ));
+        assert!(!BrowserApp::web_message_source_matches_tab(
+            "https://ad.evil.example/frame.html",
+            Some("https://example.com/article"),
+            None,
+        ));
+        assert!(!BrowserApp::web_message_source_matches_tab(
+            "http://example.com/page",
+            Some("https://example.com/page"),
+            None,
+        ));
+        assert!(!BrowserApp::web_message_source_matches_tab(
+            "about:blank",
+            Some("https://example.com/page"),
+            None,
+        ));
+        assert!(!BrowserApp::web_message_source_matches_tab(
+            "file:///C:/temp/test.html",
+            Some("file:///C:/temp/test.html"),
+            None,
+        ));
+        assert!(!BrowserApp::web_message_source_matches_tab(
+            "",
+            Some("https://example.com/page"),
+            None,
+        ));
     }
 }

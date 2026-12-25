@@ -111,6 +111,7 @@ pub enum WebViewEvent {
     WebMessageReceived {
         tab_id: TabId,
         epoch: u64,
+        source: String,
         message: String,
     },
     NewWindowRequested {
@@ -2061,10 +2062,19 @@ fn register_web_message_received(
                             String::new()
                         }
                     };
+                    let mut source_pwstr = windows_core::PWSTR::null();
+                    let source = unsafe {
+                        if args.Source(&mut source_pwstr).is_ok() {
+                            take_pwstr(source_pwstr)
+                        } else {
+                            String::new()
+                        }
+                    };
                     if !msg.is_empty() {
                         sink(WebViewEvent::WebMessageReceived {
                             tab_id,
                             epoch,
+                            source,
                             message: msg,
                         });
                     }

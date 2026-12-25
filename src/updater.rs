@@ -406,27 +406,173 @@ pub fn check_for_updates_blocking(
     }
 }
 
-fn fetch_url_via_winhttp(url: &str) -> Result<String, String> {
+fn parse_winhttp_url(url: &str) -> Result<(bool, &str, u16, &str), String> {
     let trimmed = url.trim();
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err("Unsupported update feed URL scheme.".to_string());
+        return Err("Unsupported URL scheme.".to_string());
     };
     let (host_port, path_part) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, "/"),
     };
     let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
-        let parsed = p
-            .parse::<u16>()
-            .map_err(|_| "Invalid feed port.".to_string())?;
+        let parsed = p.parse::<u16>().map_err(|_| "Invalid port.".to_string())?;
         (h, parsed)
     } else {
         (host_port, if is_https { 443 } else { 80 })
     };
+    if host.is_empty() {
+        return Err("Missing host.".to_string());
+    }
+    Ok((is_https, host, port, path_part))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("127.0.0.1")
+        || host.eq_ignore_ascii_case("localhost")
+        || host == "[::1]"
+}
+
+fn validate_report_endpoint_url(url: &str) -> Result<(bool, &str, u16, &str), String> {
+    let (is_https, host, port, path_part) = parse_winhttp_url(url)?;
+    if !is_https && !is_loopback_host(host) {
+        return Err("Report endpoint must use HTTPS.".to_string());
+    }
+    Ok((is_https, host, port, path_part))
+}
+
+pub fn post_json_to_endpoint(endpoint_url: &str, json_body: &str) -> Result<u16, String> {
+    let (is_https, host, port, path_part) = validate_report_endpoint_url(endpoint_url)?;
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            pszagentw: *const u16,
+            dwaccesstype: u32,
+            pszproxyw: *const u16,
+            pszproxybypassw: *const u16,
+            dwflags: u32,
+        ) -> *mut c_void;
+        fn WinHttpConnect(
+            hsession: *mut c_void,
+            pswzservername: *const u16,
+            nserverport: u16,
+            dwreserved: u32,
+        ) -> *mut c_void;
+        fn WinHttpOpenRequest(
+            hconnect: *mut c_void,
+            pwszverb: *const u16,
+            pwszobjectname: *const u16,
+            pwszversion: *const u16,
+            pwszreferrer: *const u16,
+            ppwszaccepttypes: *const *const u16,
+            dwflags: u32,
+        ) -> *mut c_void;
+        fn WinHttpSendRequest(
+            hrequest: *mut c_void,
+            lpszheaders: *const u16,
+            dwheaderslength: u32,
+            lpoptional: *const c_void,
+            dwoptionallength: u32,
+            dwtotallength: u32,
+            dwcontext: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(hrequest: *mut c_void, lpreserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            hrequest: *mut c_void,
+            dwinfolevel: u32,
+            pwszname: *const u16,
+            lpbuffer: *mut c_void,
+            lpdwbufferlength: *mut u32,
+            lpdwindex: *mut u32,
+        ) -> i32;
+        fn WinHttpSetTimeouts(
+            hinternet: *mut c_void,
+            nresolvetimeout: i32,
+            nconnecttimeout: i32,
+            nsendtimeout: i32,
+            nreceivetimeout: i32,
+        ) -> i32;
+        fn WinHttpCloseHandle(hinternet: *mut c_void) -> i32;
+    }
+
+    let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let agent_w = to_w("KitBrowser-Report/1.0");
+    let host_w = to_w(host);
+    let path_w = to_w(path_part);
+    let post_w = to_w("POST");
+    let hdr_w = to_w("Content-Type: application/json\r\n");
+    let hdr_len = (hdr_w.len() - 1) as u32;
+    let body_bytes = json_body.as_bytes();
+
+    unsafe {
+        let session = WinHttpOpen(agent_w.as_ptr(), 0, ptr::null(), ptr::null(), 0);
+        if session.is_null() {
+            return Err("WinHttpOpen failed.".to_string());
+        }
+        let _ = WinHttpSetTimeouts(session, 4000, 5000, 5000, 8000);
+        let connect = WinHttpConnect(session, host_w.as_ptr(), port, 0);
+        if connect.is_null() {
+            WinHttpCloseHandle(session);
+            return Err("Unable to connect to report relay.".to_string());
+        }
+        let flags = if is_https { 0x0080_0000 } else { 0 };
+        let req = WinHttpOpenRequest(
+            connect,
+            post_w.as_ptr(),
+            path_w.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            flags,
+        );
+        if req.is_null() {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("WinHttpOpenRequest failed.".to_string());
+        }
+        let sent = WinHttpSendRequest(
+            req,
+            hdr_w.as_ptr(),
+            hdr_len,
+            body_bytes.as_ptr().cast(),
+            body_bytes.len() as u32,
+            body_bytes.len() as u32,
+            0,
+        );
+        if sent == 0 || WinHttpReceiveResponse(req, ptr::null_mut()) == 0 {
+            WinHttpCloseHandle(req);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("Report relay unreachable or timed out.".to_string());
+        }
+        let mut status: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(
+            req,
+            19 | 0x2000_0000,
+            ptr::null(),
+            (&mut status as *mut u32).cast(),
+            &mut status_len,
+            ptr::null_mut(),
+        );
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+        if (200..=299).contains(&status) {
+            Ok(status as u16)
+        } else {
+            Err(format!("Report relay returned HTTP {status}."))
+        }
+    }
+}
+
+fn fetch_url_via_winhttp(url: &str) -> Result<String, String> {
+    let (is_https, host, port, path_part) = parse_winhttp_url(url)?;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -1406,5 +1552,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("signature verification failed"), "{err}");
+    }
+
+    #[test]
+    fn test_post_json_endpoint_validation() {
+        assert!(
+            validate_report_endpoint_url("https://kitbrowser-report.example.workers.dev/report")
+                .is_ok()
+        );
+        assert!(validate_report_endpoint_url("http://127.0.0.1:8787/report").is_ok());
+        assert!(validate_report_endpoint_url("http://example.com/report").is_err());
+        assert!(validate_report_endpoint_url("ftp://example.com/report").is_err());
     }
 }
