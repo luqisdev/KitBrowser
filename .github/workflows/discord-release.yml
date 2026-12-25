@@ -1,0 +1,77 @@
+name: Notify Discord on Release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  notify-discord:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post release notes to Discord
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
+          if not webhook_url:
+              print("DISCORD_RELEASE_WEBHOOK secret is not configured; skipping.")
+              raise SystemExit(0)
+
+          with open(os.environ["GITHUB_EVENT_PATH"], "r", encoding="utf-8") as f:
+              event = json.load(f)
+
+          release = event.get("release") or {}
+          if release.get("draft") or release.get("prerelease"):
+              print("Draft or prerelease; skipping Discord notification.")
+              raise SystemExit(0)
+
+          tag = release.get("tag_name", "")
+          title = (release.get("name") or tag or "KitBrowser Release").strip()
+          html_url = release.get("html_url", "https://github.com/luqisdev/KitBrowser/releases")
+          pub_at = release.get("published_at") or release.get("created_at") or ""
+          body = (release.get("body") or "").strip()
+
+          limit = 3850
+          if len(body) > limit:
+              cut = body[:limit]
+              nl = cut.rfind("\n")
+              if nl > limit // 2:
+                  cut = cut[:nl]
+              body = cut.rstrip() + f"\n\n...\n[Tüm sürüm notlarını GitHub'da gör]({html_url})"
+
+          payload = {
+              "username": "KitBrowser Releases",
+              "embeds": [
+                  {
+                      "title": title,
+                      "url": html_url,
+                      "description": body,
+                      "color": 0x9B87F5,
+                      "timestamp": pub_at,
+                      "footer": {"text": "KitBrowser • luqis.live/kite"},
+                  }
+              ],
+          }
+
+          req = urllib.request.Request(
+              webhook_url + "?wait=true",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "KitBrowser-Release-Notifier/1.0",
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print(f"Discord notified for {tag}: HTTP {resp.status}")
+          except urllib.error.HTTPError as e:
+              err = e.read().decode("utf-8", errors="replace")
+              raise SystemExit(f"Discord webhook failed ({e.code}): {err}")
+          PY
