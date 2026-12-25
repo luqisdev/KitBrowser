@@ -19,10 +19,10 @@
 
 ## Features
 
-- **Appearance & Native Chrome:** Graphite and Midnight frosted-glass themes, unified header, slim left rail, custom vector icons, frame-paced animations (`System` / `On` / `Off`), tab hover preview cards, and a native Settings tab.
-- **Tabs, Groups & Workspaces:** Named **Workspaces** with tab & group preservation, collapsible color-coded **Tab Groups**, **Pin Tab**, **Tab Audio Indicator & Mute**, **Duplicate**, **Close other tabs**, **Close tabs to the right**, **Open in new private window**, **MRU Tab Search** (`Ctrl+Shift+A`), **Reopen closed tab** (`Ctrl+Shift+T`), **Tab & Memory** panel (`Ctrl+Shift+M`), and unexpected-exit session recovery.
-- **Browsing, Search & Tools:** Smart address-bar autocomplete (past searches, live OpenSearch suggestions in non-private windows, bookmarks & history), **Custom search engines** with keyword shortcuts, **Find in page** (`Ctrl+F`), **Per-site zoom** (`Ctrl++` / `Ctrl+-` / `Ctrl+0` with an address-bar reset pill), `F11` full screen, and `Ctrl+P` print / Save as PDF.
-- **Bookmarks & Downloads:** **Bookmarks Bar** (`Ctrl+Shift+B`), one-click **Google Chrome / Microsoft Edge / HTML bookmark import**, HTML export, **Pause / Resume** download controls, and a toolbar download-completion indicator with **Open** and **Show in Folder**.
+- **Appearance & Native Chrome:** Graphite, Midnight, and **Custom** themes (with 5 customizable color slots: Base, Surface, Accent, Text, Muted), unified header, slim left rail, custom vector icons, frame-paced animations (`System` / `On` / `Off`), tab hover preview cards, and a native Settings tab.
+- **Tabs, Groups & Workspaces:** Named **Workspaces** with tab & group preservation, collapsible color-coded **Tab Groups**, **Pin Tab**, **Tab Audio Indicator & Mute**, **Duplicate**, **Close other tabs**, **Close tabs to the right**, **Open in new private window**, **MRU Tab Search** (`Ctrl+Shift+A`), **Command Palette** (`Ctrl+Shift+P`), **Reopen closed tab** (`Ctrl+Shift+T`), **Tab & Memory** panel (`Ctrl+Shift+M`), and unexpected-exit session recovery.
+- **Browsing, Search & Tools:** Smart address-bar autocomplete (past searches, live OpenSearch suggestions in non-private windows, bookmarks & history), **Custom search engines** with keyword shortcuts, **Show QR code** for the current URL, **Save Page As** (`Ctrl+S`), **Find in page** (`Ctrl+F`), **Per-site zoom** (`Ctrl++` / `Ctrl+-` / `Ctrl+0` with an address-bar reset pill), `F11` full screen, and `Ctrl+P` print / Save as PDF.
+- **Bookmarks & Downloads:** **Bookmarks Bar** (`Ctrl+Shift+B`), one-click **Google Chrome / Microsoft Edge / HTML bookmark import**, HTML export, configurable **Custom download location** (`Settings → Downloads`), **Pause / Resume** download controls, and a toolbar download-completion indicator with **Open** and **Show in Folder**.
 - **Privacy, Networking & Updates:** Dedicated **Private Window** button beside `+` (isolated ephemeral profile), browser-only **Cloudflare Secure DNS (DoH)** toggle, opt-in **Tracker & Ad Blocker** with per-site exceptions, **Site Information & Permissions** popup, targeted site-data clearing, built-in **Report an issue** dialog, and a **signed in-app auto-updater** (`Settings → About KitBrowser → Check for updates` with ECDSA P-256 manifest + SHA-256 verification).
 - **Upgrade Compatibility:** Preserves `%LOCALAPPDATA%\kitbw\User Data` and Inno Setup `AppId` (`{8F3B7D92-4C1E-4A6B-9E25-7C04A8D31F62}`) so upgrades keep existing bookmarks, history, sessions, and settings.
 
@@ -77,10 +77,20 @@ Matching corresponding source archives (`KitBrowser-src-<version>.zip`) and rele
 
 ---
 
-## Testing and Historical Benchmarks
+## Testing and Benchmarks
 
-- **Unit & Regression Checks:** `cargo test` runs **59 unit tests** covering tab lifecycle, parking, groups, session persistence, bookmarks (HTML & Chromium JSON import), downloads, settings, URL/search parsing, blocker rules, DNS-over-HTTPS encoding, and signed manifest verification.
+- **Unit & Regression Checks:** `cargo test` runs **60 unit tests** (`60 passed; 0 failed`) covering tab lifecycle, parking, groups, session persistence, bookmarks (HTML & Chromium JSON import), downloads, settings, URL/search parsing, QR matrix encoding, blocker rules, DNS-over-HTTPS encoding, and signed manifest verification.
+- **Cold Blank Startup & Session Preservation:** Verified on `target/release/kitbw.exe` with **0 attributable WebView2 processes** on cold blank startup and when opening Settings (`Ctrl+,`), and `test_session_login.py` passing (`7/7` authenticated checks, `env_create_count: 1`).
 - **Reproducible Harness:** See [benchmarks/README.md](benchmarks/README.md) for running [measure_process_breakdown.py](benchmarks/public/measure_process_breakdown.py) and [test_session_login.py](benchmarks/public/test_session_login.py).
+
+### Current Simple-Page Memory Breakdown (5-Run Medians)
+
+Measured on the current `kitbw.exe` release build over **5 matched runs** on [simple.html](benchmarks/public/fixtures/simple.html) using **Private Working Set (MiB)** (`measure_process_breakdown.py --exe target/release/kitbw.exe --runs 5`):
+
+| Stage (5-Run Median) | Host (`kitbw.exe`) | Browser | GPU | Renderer (1) | Other WV2 | Total PWS (WV2 Count) |
+|---|---|---|---|---|---|---|
+| **Loaded Simple Page** | **4.76 MiB** | 30.05 MiB | 73.86 MiB | 20.29 MiB | 21.07 MiB | **151.60 MiB** (6 WV2) |
+| **Blank Tab While Web Tab Open (Settled 4.0 s)** | **4.76 MiB** | 29.87 MiB | 73.86 MiB | 20.30 MiB | 21.07 MiB | **151.52 MiB** (6 WV2) |
 
 ### Historical Simple-Page Memory Comparison (Pre-Rename `KitBW` Prereleases)
 

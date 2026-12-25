@@ -199,6 +199,11 @@ pub enum WebViewEvent {
         uri: String,
         title: String,
     },
+    PageSaved {
+        path: std::path::PathBuf,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
 pub fn format_download_interrupt_reason(reason: i32) -> &'static str {
@@ -731,6 +736,51 @@ document.documentElement.appendChild(ov);
                     &stream,
                     &handler,
                 )
+                .is_ok()
+        }
+    }
+
+    pub fn save_page_as_html(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
+        let path_cb = path.clone();
+        let script =
+            pwstr_from_str("document.documentElement ? document.documentElement.outerHTML : ''");
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |err, result| {
+            if let Err(e) = err {
+                sink(WebViewEvent::PageSaved {
+                    path: path_cb,
+                    ok: false,
+                    error: Some(format!("ExecuteScript failed: {e}")),
+                });
+                return Ok(());
+            }
+            let raw = result;
+            let html = decode_json_string_literal(&raw);
+            let full = if html
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("<!doctype")
+            {
+                html
+            } else {
+                format!("<!DOCTYPE html>\n{html}")
+            };
+            match std::fs::write(&path_cb, full.as_bytes()) {
+                Ok(()) => sink(WebViewEvent::PageSaved {
+                    path: path_cb,
+                    ok: true,
+                    error: None,
+                }),
+                Err(e) => sink(WebViewEvent::PageSaved {
+                    path: path_cb,
+                    ok: false,
+                    error: Some(format!("Write failed: {e}")),
+                }),
+            }
+            Ok(())
+        }));
+        unsafe {
+            self.webview
+                .ExecuteScript(PCWSTR(script.as_ptr()), &handler)
                 .is_ok()
         }
     }
@@ -1325,6 +1375,13 @@ impl WebViewHost {
     pub fn capture_active_screenshot(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
         if let Some(live) = self.live.as_ref() {
             return live.capture_preview_to_png(path, sink);
+        }
+        false
+    }
+
+    pub fn save_active_page_as_html(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            return live.save_page_as_html(path, sink);
         }
         false
     }
@@ -2339,6 +2396,42 @@ fn register_title_changed(
             .map_err(|e| format!("add_DocumentTitleChanged failed: {e}"))?;
     }
     Ok(token)
+}
+
+fn decode_json_string_literal(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('/') => out.push('/'),
+                    Some('u') => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if let Ok(code) = u32::from_str_radix(&hex, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                        }
+                    }
+                    Some(other) => out.push(other),
+                    None => break,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn create_controller_with_privacy(

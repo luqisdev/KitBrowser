@@ -8,6 +8,7 @@ mod dns;
 mod downloads;
 mod permissions;
 mod profile;
+mod qr;
 mod session;
 mod settings;
 mod shortcuts;

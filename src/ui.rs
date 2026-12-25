@@ -72,8 +72,8 @@ use crate::session::{
     load_session, remove_saved_session, save_session_atomic,
 };
 use crate::settings::{
-    AnimationMode, AutoParkDelay, BrowserSettings, BrowserTheme, SearchEngine, SettingsLoadOutcome,
-    SettingsStore,
+    AnimationMode, AutoParkDelay, BrowserSettings, BrowserTheme, CustomThemeColors, SearchEngine,
+    SettingsLoadOutcome, SettingsStore,
 };
 use crate::shortcuts::NewTabShortcutsStore;
 use crate::tabs::{MAX_TAB_HISTORY_ENTRIES, TabId, TabManager, TabVisualState};
@@ -265,6 +265,51 @@ const fn palette_for_theme(theme: BrowserTheme) -> ThemePalette {
     match theme {
         BrowserTheme::Graphite => GRAPHITE_PALETTE,
         BrowserTheme::Midnight => MIDNIGHT_PALETTE,
+        BrowserTheme::Custom => GRAPHITE_PALETTE,
+    }
+}
+
+fn colorref_from_rgb_u32(c: u32) -> COLORREF {
+    rgb(
+        ((c >> 16) & 0xFF) as u8,
+        ((c >> 8) & 0xFF) as u8,
+        (c & 0xFF) as u8,
+    )
+}
+
+fn mix_rgb_u32(a: u32, b: u32, b_pct: u32) -> u32 {
+    let a_pct = 100 - b_pct;
+    let r = (((a >> 16) & 0xFF) * a_pct + ((b >> 16) & 0xFF) * b_pct) / 100;
+    let g = (((a >> 8) & 0xFF) * a_pct + ((b >> 8) & 0xFF) * b_pct) / 100;
+    let bl = ((a & 0xFF) * a_pct + (b & 0xFF) * b_pct) / 100;
+    (r << 16) | (g << 8) | bl
+}
+
+fn palette_for_custom_theme(c: CustomThemeColors) -> ThemePalette {
+    let base = c.bg_base & 0xFFFFFF;
+    let surf = c.bg_surface & 0xFFFFFF;
+    let acc = c.accent & 0xFFFFFF;
+    let txt1 = c.text_primary & 0xFFFFFF;
+    let txt2 = c.text_secondary & 0xFFFFFF;
+    ThemePalette {
+        bg_tab_strip: colorref_from_rgb_u32(base),
+        bg_tab_idle: colorref_from_rgb_u32(mix_rgb_u32(base, surf, 25)),
+        bg_tab_hover: colorref_from_rgb_u32(mix_rgb_u32(surf, txt1, 8)),
+        bg_tab_active: colorref_from_rgb_u32(surf),
+        bg_nav_bar: colorref_from_rgb_u32(surf),
+        bg_input: colorref_from_rgb_u32(mix_rgb_u32(base, 0x000000, 15)),
+        bg_canvas: colorref_from_rgb_u32(mix_rgb_u32(base, 0x000000, 12)),
+        bg_card: colorref_from_rgb_u32(mix_rgb_u32(surf, txt1, 5)),
+        bg_btn_hover: colorref_from_rgb_u32(mix_rgb_u32(surf, txt1, 12)),
+        bg_btn_pressed: colorref_from_rgb_u32(base),
+        border_subtle: colorref_from_rgb_u32(mix_rgb_u32(surf, txt2, 22)),
+        border_active: colorref_from_rgb_u32(mix_rgb_u32(surf, acc, 45)),
+        accent: colorref_from_rgb_u32(acc),
+        accent_subtle: colorref_from_rgb_u32(mix_rgb_u32(surf, acc, 22)),
+        warn_nomatch: rgb(0xF2, 0x8B, 0x8B),
+        text_primary: colorref_from_rgb_u32(txt1),
+        text_secondary: colorref_from_rgb_u32(txt2),
+        text_disabled: colorref_from_rgb_u32(mix_rgb_u32(surf, txt2, 45)),
     }
 }
 
@@ -359,6 +404,14 @@ enum HitTarget {
     SettingsAskSaveDownloadToggleButton,
     SettingsThemeGraphiteButton,
     SettingsThemeMidnightButton,
+    SettingsThemeCustomButton,
+    SettingsCustomColorSwatch(usize),
+    SettingsCustomThemeResetButton,
+    SettingsDownloadDirChooseButton,
+    SettingsDownloadDirResetButton,
+    QrCloseButton,
+    CommandPaletteItem(usize),
+    CommandPaletteBackdrop,
     SettingsAnimSystemButton,
     SettingsAnimOnButton,
     SettingsAnimOffButton,
@@ -580,6 +633,17 @@ struct LayoutMetrics {
     st_row_theme_rect: RECT,
     st_theme_graphite_btn_rect: RECT,
     st_theme_midnight_btn_rect: RECT,
+    st_theme_custom_btn_rect: RECT,
+    st_row_custom_colors_rect: RECT,
+    st_color_swatch_rects: [RECT; 5],
+    st_custom_theme_reset_btn_rect: RECT,
+    st_row_download_dir_rect: RECT,
+    st_dl_dir_choose_btn_rect: RECT,
+    st_dl_dir_reset_btn_rect: RECT,
+    qr_card_rect: RECT,
+    qr_close_btn_rect: RECT,
+    cmd_palette_card_rect: RECT,
+    cmd_palette_item_rects: Vec<RECT>,
     st_row_anim_rect: RECT,
     st_anim_system_btn_rect: RECT,
     st_anim_on_btn_rect: RECT,
@@ -926,6 +990,12 @@ pub struct BrowserApp {
     split_view_active: bool,
     split_view_url: String,
     split_view_title: String,
+    qr_popup_open: bool,
+    qr_popup_url: String,
+    qr_popup_matrix: Option<crate::qr::QrMatrix>,
+    command_palette_open: bool,
+    command_palette_query: String,
+    command_palette_selected: usize,
     pub telemetry: TelemetryLogger,
     pub bench_opts: BenchOptions,
     verify_step: usize,
@@ -1235,8 +1305,20 @@ impl BrowserApp {
             }
         };
 
+        let custom_dl_override = {
+            let s = settings.effective().custom_download_dir;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(trimmed))
+            }
+        };
         let default_downloads_dir = resolve_default_downloads_dir(
-            bench_opts.downloads_dir_override.as_deref(),
+            bench_opts
+                .downloads_dir_override
+                .as_deref()
+                .or(custom_dl_override.as_deref()),
             &profile_guard.user_data_folder,
         );
         let mut dns_manager = crate::dns::DnsManager::new(
@@ -1459,6 +1541,12 @@ impl BrowserApp {
             split_view_active: false,
             split_view_url: String::new(),
             split_view_title: String::new(),
+            qr_popup_open: false,
+            qr_popup_url: String::new(),
+            qr_popup_matrix: None,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            command_palette_selected: 0,
             telemetry,
             bench_opts,
             verify_step: 0,
@@ -1944,6 +2032,18 @@ impl BrowserApp {
                     {
                         app.tab_search_query.push(c);
                         app.tab_search_selected = 0;
+                        app.recompute_layout();
+                    }
+                    return LRESULT(0);
+                }
+                if app.command_palette_open {
+                    let ch_u16 = wparam.0 as u16;
+                    if let Some(c) = char::from_u32(ch_u16 as u32)
+                        && !c.is_control()
+                        && app.command_palette_query.len() < 80
+                    {
+                        app.command_palette_query.push(c);
+                        app.command_palette_selected = 0;
                         app.recompute_layout();
                     }
                     return LRESULT(0);
@@ -4131,17 +4231,19 @@ impl BrowserApp {
             } else {
                 self.layout.scale(76)
             };
-            let theme_row_h = if narrow {
-                self.layout.scale(164)
+            let theme_row_h = self.layout.scale(164);
+            let custom_colors_row_h = if narrow {
+                self.layout.scale(178)
             } else {
-                self.layout.scale(142)
+                self.layout.scale(128)
             };
             let sec_h = self.layout.scale(26);
             let row_gap = self.layout.scale(12);
 
             let mut total_h = 0;
             if show_appearance {
-                total_h += sec_h + theme_row_h + row_gap + row_h + row_gap;
+                total_h +=
+                    sec_h + theme_row_h + row_gap + custom_colors_row_h + row_gap + row_h + row_gap;
             }
             if show_startup {
                 total_h += sec_h + row_h + row_gap;
@@ -4192,32 +4294,85 @@ impl BrowserApp {
                     bottom: cur_y + theme_row_h,
                 };
                 let swatch_gap = self.layout.scale(12);
-                let swatch_w = if narrow {
-                    ((mp_w - swatch_gap - self.layout.scale(8)) / 2).max(110)
-                } else {
-                    self.layout.scale(168).min(((mp_w * 48) / 200).max(110))
-                };
-                let swatch_h = self.layout.scale(92);
-                let swatch_y = if narrow {
-                    cur_y + theme_row_h - swatch_h - self.layout.scale(10)
-                } else {
-                    cur_y + (theme_row_h - swatch_h) / 2
-                };
-                let mid_r = mp.right - self.layout.scale(4);
-                self.layout.st_theme_midnight_btn_rect = RECT {
-                    left: mid_r - swatch_w,
+                let avail_w = (mp_w - self.layout.scale(24) - swatch_gap * 2).max(240);
+                let swatch_w = (avail_w / 3).clamp(self.layout.scale(108), self.layout.scale(172));
+                let swatch_h = self.layout.scale(88);
+                let swatch_y = cur_y + theme_row_h - swatch_h - self.layout.scale(12);
+                let grp_l = mp.left + self.layout.scale(12);
+                self.layout.st_theme_graphite_btn_rect = RECT {
+                    left: grp_l,
                     top: swatch_y,
-                    right: mid_r,
+                    right: grp_l + swatch_w,
                     bottom: swatch_y + swatch_h,
                 };
-                let grp_r = self.layout.st_theme_midnight_btn_rect.left - swatch_gap;
-                self.layout.st_theme_graphite_btn_rect = RECT {
-                    left: grp_r - swatch_w,
+                let mid_l = self.layout.st_theme_graphite_btn_rect.right + swatch_gap;
+                self.layout.st_theme_midnight_btn_rect = RECT {
+                    left: mid_l,
                     top: swatch_y,
-                    right: grp_r,
+                    right: mid_l + swatch_w,
+                    bottom: swatch_y + swatch_h,
+                };
+                let cust_l = self.layout.st_theme_midnight_btn_rect.right + swatch_gap;
+                self.layout.st_theme_custom_btn_rect = RECT {
+                    left: cust_l,
+                    top: swatch_y,
+                    right: cust_l + swatch_w,
                     bottom: swatch_y + swatch_h,
                 };
                 cur_y += theme_row_h + row_gap;
+
+                self.layout.st_row_custom_colors_rect = RECT {
+                    left: mp.left,
+                    top: cur_y,
+                    right: mp.right,
+                    bottom: cur_y + custom_colors_row_h,
+                };
+                let rst_w = self.layout.scale(72);
+                self.layout.st_custom_theme_reset_btn_rect = RECT {
+                    left: mp.right - rst_w - self.layout.scale(12),
+                    top: cur_y + self.layout.scale(12),
+                    right: mp.right - self.layout.scale(12),
+                    bottom: cur_y + self.layout.scale(12) + ctl_h,
+                };
+                let sw_gap = self.layout.scale(8);
+                let sw_h = self.layout.scale(48);
+                let inner_l = mp.left + self.layout.scale(12);
+                let inner_w = (mp_w - self.layout.scale(24)).max(220);
+                if narrow {
+                    let cols = 3;
+                    let card_w =
+                        ((inner_w - sw_gap * (cols - 1)) / cols).max(self.layout.scale(72));
+                    let row1_y = cur_y + self.layout.scale(60);
+                    let row2_y = row1_y + sw_h + self.layout.scale(8);
+                    for i in 0..5 {
+                        let (r, c) = if i < 3 {
+                            (0, i as i32)
+                        } else {
+                            (1, (i - 3) as i32)
+                        };
+                        let l = inner_l + c * (card_w + sw_gap);
+                        let t = if r == 0 { row1_y } else { row2_y };
+                        self.layout.st_color_swatch_rects[i] = RECT {
+                            left: l,
+                            top: t,
+                            right: l + card_w,
+                            bottom: t + sw_h,
+                        };
+                    }
+                } else {
+                    let card_w = ((inner_w - sw_gap * 4) / 5).max(self.layout.scale(86));
+                    let sw_y = cur_y + self.layout.scale(64);
+                    for i in 0..5 {
+                        let l = inner_l + (i as i32) * (card_w + sw_gap);
+                        self.layout.st_color_swatch_rects[i] = RECT {
+                            left: l,
+                            top: sw_y,
+                            right: l + card_w,
+                            bottom: sw_y + sw_h,
+                        };
+                    }
+                }
+                cur_y += custom_colors_row_h + row_gap;
 
                 self.layout.st_row_anim_rect = RECT {
                     left: mp.left,
@@ -4258,6 +4413,10 @@ impl BrowserApp {
                 self.layout.st_row_theme_rect = RECT::default();
                 self.layout.st_theme_graphite_btn_rect = RECT::default();
                 self.layout.st_theme_midnight_btn_rect = RECT::default();
+                self.layout.st_theme_custom_btn_rect = RECT::default();
+                self.layout.st_row_custom_colors_rect = RECT::default();
+                self.layout.st_color_swatch_rects = [RECT::default(); 5];
+                self.layout.st_custom_theme_reset_btn_rect = RECT::default();
                 self.layout.st_row_anim_rect = RECT::default();
                 self.layout.st_anim_system_btn_rect = RECT::default();
                 self.layout.st_anim_on_btn_rect = RECT::default();
@@ -4458,9 +4617,40 @@ impl BrowserApp {
                     right: mp.right - self.layout.scale(4),
                     bottom: tog_y + ctl_h,
                 };
+                cur_y += row_h + row_gap;
+                self.layout.st_row_download_dir_rect = RECT {
+                    left: mp.left,
+                    top: cur_y,
+                    right: mp.right,
+                    bottom: cur_y + row_h,
+                };
+                let rst_w = self.layout.scale(68);
+                let chs_w = self.layout.scale(84);
+                let b_y = if narrow {
+                    cur_y + row_h - ctl_h - self.layout.scale(10)
+                } else {
+                    cur_y + (row_h - ctl_h) / 2
+                };
+                let rst_r = mp.right - self.layout.scale(4);
+                self.layout.st_dl_dir_reset_btn_rect = RECT {
+                    left: rst_r - rst_w,
+                    top: b_y,
+                    right: rst_r,
+                    bottom: b_y + ctl_h,
+                };
+                let chs_r = self.layout.st_dl_dir_reset_btn_rect.left - self.layout.scale(6);
+                self.layout.st_dl_dir_choose_btn_rect = RECT {
+                    left: chs_r - chs_w,
+                    top: b_y,
+                    right: chs_r,
+                    bottom: b_y + ctl_h,
+                };
             } else {
                 self.layout.st_row_ask_download_rect = RECT::default();
                 self.layout.st_ask_download_toggle_btn_rect = RECT::default();
+                self.layout.st_row_download_dir_rect = RECT::default();
+                self.layout.st_dl_dir_choose_btn_rect = RECT::default();
+                self.layout.st_dl_dir_reset_btn_rect = RECT::default();
             }
 
             self.layout.st_priv_perm_revoke_rects.clear();
@@ -4691,6 +4881,13 @@ impl BrowserApp {
             self.layout.st_row_theme_rect = RECT::default();
             self.layout.st_theme_graphite_btn_rect = RECT::default();
             self.layout.st_theme_midnight_btn_rect = RECT::default();
+            self.layout.st_theme_custom_btn_rect = RECT::default();
+            self.layout.st_row_custom_colors_rect = RECT::default();
+            self.layout.st_color_swatch_rects = [RECT::default(); 5];
+            self.layout.st_custom_theme_reset_btn_rect = RECT::default();
+            self.layout.st_row_download_dir_rect = RECT::default();
+            self.layout.st_dl_dir_choose_btn_rect = RECT::default();
+            self.layout.st_dl_dir_reset_btn_rect = RECT::default();
             self.layout.st_row_anim_rect = RECT::default();
             self.layout.st_anim_system_btn_rect = RECT::default();
             self.layout.st_anim_on_btn_rect = RECT::default();
@@ -7646,8 +7843,78 @@ impl BrowserApp {
         let _ = self.set_ask_where_to_save_each_download_preference(target_flag);
     }
 
+    pub fn set_custom_theme_color(&mut self, slot: usize, rgb_val: u32) -> bool {
+        let mut candidate = self.settings.effective();
+        let clean = rgb_val & 0xFFFFFF;
+        match slot {
+            0 => candidate.custom_theme_colors.bg_base = clean,
+            1 => candidate.custom_theme_colors.bg_surface = clean,
+            2 => candidate.custom_theme_colors.accent = clean,
+            3 => candidate.custom_theme_colors.text_primary = clean,
+            4 => candidate.custom_theme_colors.text_secondary = clean,
+            _ => return false,
+        }
+        candidate.theme = BrowserTheme::Custom;
+        let ok = self.apply_settings_candidate(
+            candidate,
+            "Custom theme saved.",
+            "set_custom_theme_color",
+        );
+        self.refresh_theme_brush();
+        ok
+    }
+
+    pub fn reset_custom_theme_colors(&mut self) -> bool {
+        let mut candidate = self.settings.effective();
+        candidate.custom_theme_colors = CustomThemeColors::default();
+        candidate.theme = BrowserTheme::Custom;
+        let ok = self.apply_settings_candidate(
+            candidate,
+            "Custom theme colors reset to default.",
+            "reset_custom_theme_colors",
+        );
+        self.refresh_theme_brush();
+        ok
+    }
+
+    pub fn set_custom_download_dir(&mut self, dir: String) -> bool {
+        let mut candidate = self.settings.effective();
+        candidate.custom_download_dir = dir.trim().to_string();
+        let msg = if candidate.custom_download_dir.is_empty() {
+            "Download location reset to default Downloads folder.".to_string()
+        } else {
+            format!("Download location set to {}", candidate.custom_download_dir)
+        };
+        let ok = self.apply_settings_candidate(candidate, &msg, "set_custom_download_dir");
+        if ok {
+            let custom_opt = {
+                let s = self.settings.effective().custom_download_dir;
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(t))
+                }
+            };
+            let resolved = resolve_default_downloads_dir(
+                self.bench_opts
+                    .downloads_dir_override
+                    .as_deref()
+                    .or(custom_opt.as_deref()),
+                &self._profile_guard.user_data_folder,
+            );
+            self.default_downloads_dir = resolved;
+        }
+        ok
+    }
+
     fn palette(&self) -> ThemePalette {
-        palette_for_theme(self.settings.effective().theme)
+        let eff = self.settings.effective();
+        if eff.theme == BrowserTheme::Custom {
+            palette_for_custom_theme(eff.custom_theme_colors)
+        } else {
+            palette_for_theme(eff.theme)
+        }
     }
 
     fn refresh_theme_brush(&mut self) {
@@ -8233,8 +8500,17 @@ impl BrowserApp {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        let custom_dir_buf = {
+            let s = self.settings.effective().custom_download_dir;
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(std::path::PathBuf::from(t))
+            }
+        };
         let path = crate::downloads::resolve_default_downloads_dir(
-            None,
+            custom_dir_buf.as_deref(),
             &self._profile_guard.user_data_folder,
         )
         .join(format!("KitBrowser-Screenshot-{ts}.png"));
@@ -11952,6 +12228,25 @@ impl BrowserApp {
                         }
                     }
                 }
+                WebViewEvent::PageSaved { path, ok, error } => {
+                    if ok {
+                        self.telemetry.log_event(
+                            "page_saved",
+                            &format!(
+                                "\"path\":\"{}\"",
+                                path.to_string_lossy()
+                                    .replace('\\', "\\\\")
+                                    .replace('"', "\\\"")
+                            ),
+                        );
+                        let _ = crate::downloads::show_completed_file_in_folder(&path, false);
+                    } else if let Some(err) = error {
+                        self.telemetry.log_event(
+                            "page_save_failed",
+                            &format!("\"error\":\"{}\"", err.replace('"', "\\\"")),
+                        );
+                    }
+                }
             }
         }
     }
@@ -12371,6 +12666,26 @@ impl BrowserApp {
                 return HitTarget::BookmarkEditorUrlPill;
             }
         }
+        if self.command_palette_open {
+            for (i, &r) in self.layout.cmd_palette_item_rects.iter().enumerate() {
+                if pt_in_rect(r, pt) {
+                    return HitTarget::CommandPaletteItem(i);
+                }
+            }
+            if pt_in_rect(self.layout.cmd_palette_card_rect, pt) {
+                return HitTarget::None;
+            }
+            return HitTarget::CommandPaletteBackdrop;
+        }
+        if self.qr_popup_open {
+            if pt_in_rect(self.layout.qr_close_btn_rect, pt) {
+                return HitTarget::QrCloseButton;
+            }
+            if pt_in_rect(self.layout.qr_card_rect, pt) {
+                return HitTarget::None;
+            }
+            return HitTarget::QrCloseButton;
+        }
         if self.bookmarks_panel_open {
             if pt_in_rect(self.layout.bm_panel_close_btn_rect, pt) {
                 return HitTarget::BookmarksPanelCloseButton;
@@ -12537,6 +12852,23 @@ impl BrowserApp {
             }
             if pt_in_rect(self.layout.st_theme_midnight_btn_rect, pt) {
                 return HitTarget::SettingsThemeMidnightButton;
+            }
+            if pt_in_rect(self.layout.st_theme_custom_btn_rect, pt) {
+                return HitTarget::SettingsThemeCustomButton;
+            }
+            for (i, &sw_rc) in self.layout.st_color_swatch_rects.iter().enumerate() {
+                if sw_rc.right > sw_rc.left && pt_in_rect(sw_rc, pt) {
+                    return HitTarget::SettingsCustomColorSwatch(i);
+                }
+            }
+            if pt_in_rect(self.layout.st_custom_theme_reset_btn_rect, pt) {
+                return HitTarget::SettingsCustomThemeResetButton;
+            }
+            if pt_in_rect(self.layout.st_dl_dir_choose_btn_rect, pt) {
+                return HitTarget::SettingsDownloadDirChooseButton;
+            }
+            if pt_in_rect(self.layout.st_dl_dir_reset_btn_rect, pt) {
+                return HitTarget::SettingsDownloadDirResetButton;
             }
             if pt_in_rect(self.layout.st_anim_system_btn_rect, pt) {
                 return HitTarget::SettingsAnimSystemButton;
@@ -13012,6 +13344,20 @@ impl BrowserApp {
                 15,
                 PCWSTR(split_label.as_ptr()),
             );
+            let qr_label = pwstr_from_str("Show QR code");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                open_priv_flags,
+                16,
+                PCWSTR(qr_label.as_ptr()),
+            );
+            let save_label = pwstr_from_str("Save page as...");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                open_priv_flags,
+                17,
+                PCWSTR(save_label.as_ptr()),
+            );
             let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
                 hmenu,
                 windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
@@ -13261,6 +13607,14 @@ impl BrowserApp {
                     if let Some(ref url) = copyable_url {
                         self.toggle_split_view(Some(url.clone()));
                     }
+                }
+                16 => {
+                    if let Some(ref url) = copyable_url {
+                        self.open_qr_popup_for_url(url.clone());
+                    }
+                }
+                17 => {
+                    self.save_current_page();
                 }
                 other => {
                     let id_usize = other as usize;
@@ -13644,6 +13998,19 @@ impl BrowserApp {
                 HitTarget::SplitCloseButton => {
                     self.close_split_view();
                 }
+                HitTarget::QrCloseButton => {
+                    self.close_qr_popup();
+                }
+                HitTarget::CommandPaletteBackdrop => {
+                    self.close_command_palette();
+                }
+                HitTarget::CommandPaletteItem(idx) => {
+                    let items = self.filtered_command_palette_items();
+                    if let Some((_, _, act)) = items.get(idx).copied() {
+                        self.close_command_palette();
+                        self.execute_command_palette_action(act);
+                    }
+                }
                 HitTarget::AddressPill => unsafe {
                     let _ = SetFocus(Some(self.address_edit));
                 },
@@ -13859,6 +14226,34 @@ impl BrowserApp {
                     self.settings_focused_item = 4;
                     self.set_theme_preference(BrowserTheme::Midnight);
                 }
+                HitTarget::SettingsThemeCustomButton => {
+                    self.settings_focused_item = 4;
+                    self.set_theme_preference(BrowserTheme::Custom);
+                }
+                HitTarget::SettingsCustomColorSwatch(slot) => {
+                    let cur = self.settings.effective().custom_theme_colors;
+                    let init_rgb = match slot {
+                        0 => cur.bg_base,
+                        1 => cur.bg_surface,
+                        2 => cur.accent,
+                        3 => cur.text_primary,
+                        _ => cur.text_secondary,
+                    };
+                    if let Some(picked) = pick_color_dialog(self.hwnd, init_rgb) {
+                        self.set_custom_theme_color(slot, picked);
+                    }
+                }
+                HitTarget::SettingsCustomThemeResetButton => {
+                    self.reset_custom_theme_colors();
+                }
+                HitTarget::SettingsDownloadDirChooseButton => {
+                    if let Some(dir) = pick_folder_dialog(self.hwnd) {
+                        self.set_custom_download_dir(dir.to_string_lossy().into_owned());
+                    }
+                }
+                HitTarget::SettingsDownloadDirResetButton => {
+                    self.set_custom_download_dir(String::new());
+                }
                 HitTarget::SettingsAnimSystemButton => {
                     self.settings_focused_item = 5;
                     self.set_animations_preference(AnimationMode::System);
@@ -14022,6 +14417,13 @@ impl BrowserApp {
             | HitTarget::SettingsAskSaveDownloadToggleButton
             | HitTarget::SettingsThemeGraphiteButton
             | HitTarget::SettingsThemeMidnightButton
+            | HitTarget::SettingsThemeCustomButton
+            | HitTarget::SettingsCustomColorSwatch(_)
+            | HitTarget::SettingsCustomThemeResetButton
+            | HitTarget::SettingsDownloadDirChooseButton
+            | HitTarget::SettingsDownloadDirResetButton
+            | HitTarget::QrCloseButton
+            | HitTarget::CommandPaletteItem(_)
             | HitTarget::SettingsAnimSystemButton
             | HitTarget::SettingsAnimOnButton
             | HitTarget::SettingsAnimOffButton
@@ -14179,6 +14581,45 @@ impl BrowserApp {
                 }
             }
         }
+        if self.qr_popup_open && vk == VK_ESCAPE.0 {
+            self.close_qr_popup();
+            return true;
+        }
+        if self.command_palette_open && !ctrl_down && !alt_down {
+            if vk == VK_ESCAPE.0 {
+                self.close_command_palette();
+                return true;
+            }
+            let items = self.filtered_command_palette_items();
+            let count = items.len();
+            if vk == VK_BACK.0 {
+                self.command_palette_query.pop();
+                self.command_palette_selected = 0;
+                self.recompute_layout();
+                return true;
+            }
+            if count > 0 {
+                if vk == VK_DOWN.0 || (vk == VK_TAB.0 && !shift_down) {
+                    self.command_palette_selected = (self.command_palette_selected + 1) % count;
+                    self.recompute_layout();
+                    return true;
+                }
+                if vk == VK_UP.0 || (vk == VK_TAB.0 && shift_down) {
+                    self.command_palette_selected =
+                        (self.command_palette_selected + count - 1) % count;
+                    self.recompute_layout();
+                    return true;
+                }
+                if vk == VK_RETURN.0 {
+                    let sel = self.command_palette_selected.min(count - 1);
+                    let action_id = items[sel].2;
+                    self.close_command_palette();
+                    self.execute_command_palette_action(action_id);
+                    return true;
+                }
+            }
+            return true;
+        }
         if self.tab_search_open && !ctrl_down && !alt_down {
             let matches = self.tabs.search_tabs(&self.tab_search_query);
             let count = matches.len();
@@ -14246,6 +14687,10 @@ impl BrowserApp {
                 self.trigger_print();
                 return true;
             }
+            if vk == b'S' as u16 || vk == VK_S.0 {
+                self.save_current_page();
+                return true;
+            }
             if vk == 0xBB || vk == 0x6B {
                 // Ctrl + '+' / '='
                 self.adjust_active_site_zoom(0.1, false);
@@ -14267,6 +14712,10 @@ impl BrowserApp {
             return true;
         }
         if ctrl_down && shift_down {
+            if vk == b'P' as u16 {
+                self.open_command_palette();
+                return true;
+            }
             if vk == b'S' as u16 || vk == VK_S.0 {
                 self.capture_screenshot();
                 return true;
@@ -22592,21 +23041,18 @@ impl BrowserApp {
             let r_focused = self.settings_focused_item == 4;
             let r_hov = matches!(
                 self.hover_target,
-                HitTarget::SettingsThemeGraphiteButton | HitTarget::SettingsThemeMidnightButton
+                HitTarget::SettingsThemeGraphiteButton
+                    | HitTarget::SettingsThemeMidnightButton
+                    | HitTarget::SettingsThemeCustomButton
             );
             draw_row_chrome(row_rc, r_focused, r_hov);
 
-            let text_right = if narrow {
-                row_rc.right - self.layout.scale(10)
-            } else {
-                (self.layout.st_theme_graphite_btn_rect.left - self.layout.scale(12))
-                    .max(row_rc.left + 100)
-            };
+            let text_right = row_rc.right - self.layout.scale(12);
             let mut lbl_rc = RECT {
                 left: row_rc.left + self.layout.scale(12),
-                top: row_rc.top + self.layout.scale(12),
+                top: row_rc.top + self.layout.scale(10),
                 right: text_right,
-                bottom: row_rc.top + self.layout.scale(34),
+                bottom: row_rc.top + self.layout.scale(32),
             };
             draw_text_line(
                 hdc,
@@ -22622,9 +23068,9 @@ impl BrowserApp {
             );
             let mut desc_rc = RECT {
                 left: row_rc.left + self.layout.scale(12),
-                top: row_rc.top + self.layout.scale(34),
+                top: row_rc.top + self.layout.scale(32),
                 right: text_right,
-                bottom: row_rc.top + self.layout.scale(56),
+                bottom: row_rc.top + self.layout.scale(52),
             };
             draw_text_line(
                 hdc,
@@ -22646,8 +23092,17 @@ impl BrowserApp {
                     self.layout.st_theme_midnight_btn_rect,
                     HitTarget::SettingsThemeMidnightButton,
                 ),
+                (
+                    BrowserTheme::Custom,
+                    self.layout.st_theme_custom_btn_rect,
+                    HitTarget::SettingsThemeCustomButton,
+                ),
             ] {
-                let sw_pal = palette_for_theme(theme);
+                let sw_pal = if theme == BrowserTheme::Custom {
+                    palette_for_custom_theme(eff.custom_theme_colors)
+                } else {
+                    palette_for_theme(theme)
+                };
                 let selected = eff.theme == theme;
                 let hovered = self.hover_target == hit_variant;
                 draw_round_box(
@@ -22729,6 +23184,147 @@ impl BrowserApp {
                     };
                     draw_icon_check(hdc, chk_rc, sw_pal.accent, self.icon_stroke_w());
                 }
+            }
+
+            // Custom theme colors row (5 labeled color cards + Reset)
+            let cc_rc = self.layout.st_row_custom_colors_rect;
+            let cc_hov = matches!(
+                self.hover_target,
+                HitTarget::SettingsCustomColorSwatch(_) | HitTarget::SettingsCustomThemeResetButton
+            );
+            draw_row_chrome(cc_rc, false, cc_hov);
+            let cc_text_right = (self.layout.st_custom_theme_reset_btn_rect.left
+                - self.layout.scale(12))
+            .max(cc_rc.left + 100);
+            let mut cc_lbl = RECT {
+                left: cc_rc.left + self.layout.scale(12),
+                top: cc_rc.top + self.layout.scale(10),
+                right: cc_text_right,
+                bottom: cc_rc.top + self.layout.scale(32),
+            };
+            draw_text_line(
+                hdc,
+                "Custom theme colors",
+                &mut cc_lbl,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut cc_desc = RECT {
+                left: cc_rc.left + self.layout.scale(12),
+                top: cc_rc.top + self.layout.scale(32),
+                right: cc_text_right,
+                bottom: cc_rc.top + self.layout.scale(52),
+            };
+            draw_text_line(
+                hdc,
+                "Click any color card to customize. Automatically activates the Custom theme.",
+                &mut cc_desc,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let rst_hov = self.hover_target == HitTarget::SettingsCustomThemeResetButton;
+            draw_round_box(
+                hdc,
+                self.layout.st_custom_theme_reset_btn_rect,
+                self.layout.scale(7),
+                if rst_hov {
+                    pal.bg_btn_hover
+                } else {
+                    pal.bg_tab_idle
+                },
+                if rst_hov {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+            let mut rst_txt_rc = self.layout.st_custom_theme_reset_btn_rect;
+            draw_text_line(
+                hdc,
+                "Reset",
+                &mut rst_txt_rc,
+                self.fonts.small_font,
+                if rst_hov {
+                    pal.accent
+                } else {
+                    pal.text_primary
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+
+            let cc_items = [
+                ("Base", eff.custom_theme_colors.bg_base),
+                ("Surface", eff.custom_theme_colors.bg_surface),
+                ("Accent", eff.custom_theme_colors.accent),
+                ("Text", eff.custom_theme_colors.text_primary),
+                ("Muted", eff.custom_theme_colors.text_secondary),
+            ];
+            for (i, (&(role_lbl, rgb_v), &card_rc)) in cc_items
+                .iter()
+                .zip(self.layout.st_color_swatch_rects.iter())
+                .enumerate()
+            {
+                let hov = self.hover_target == HitTarget::SettingsCustomColorSwatch(i);
+                draw_round_box(
+                    hdc,
+                    card_rc,
+                    self.layout.scale(8),
+                    if hov {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_tab_idle
+                    },
+                    if hov { pal.accent } else { pal.border_subtle },
+                );
+                let pad = self.layout.scale(8);
+                let dot_sz = self.layout.scale(24);
+                let dot_y = card_rc.top + (card_rc.bottom - card_rc.top - dot_sz) / 2;
+                let dot_rc = RECT {
+                    left: card_rc.left + pad,
+                    top: dot_y,
+                    right: card_rc.left + pad + dot_sz,
+                    bottom: dot_y + dot_sz,
+                };
+                draw_round_box(
+                    hdc,
+                    dot_rc,
+                    self.layout.scale(6),
+                    colorref_from_rgb_u32(rgb_v),
+                    if hov { pal.accent } else { pal.border_active },
+                );
+                let txt_l = dot_rc.right + self.layout.scale(8);
+                let txt_r = card_rc.right - self.layout.scale(6);
+                let mut name_rc = RECT {
+                    left: txt_l,
+                    top: card_rc.top + self.layout.scale(7),
+                    right: txt_r,
+                    bottom: card_rc.top + self.layout.scale(25),
+                };
+                draw_text_line(
+                    hdc,
+                    role_lbl,
+                    &mut name_rc,
+                    self.fonts.small_font,
+                    if hov { pal.accent } else { pal.text_primary },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                let hex_str = format!("#{:06X}", rgb_v & 0xFFFFFF);
+                let mut hex_rc = RECT {
+                    left: txt_l,
+                    top: card_rc.top + self.layout.scale(24),
+                    right: txt_r,
+                    bottom: card_rc.top + self.layout.scale(42),
+                };
+                draw_text_line(
+                    hdc,
+                    &hex_str,
+                    &mut hex_rc,
+                    self.fonts.small_font,
+                    pal.text_secondary,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
             }
 
             // Interface animations row (focus index 5)
@@ -23331,6 +23927,84 @@ impl BrowserApp {
                 r_focused,
                 pal,
             );
+
+            // Custom download directory row
+            let dl_rc = self.layout.st_row_download_dir_rect;
+            let dl_hov = matches!(
+                self.hover_target,
+                HitTarget::SettingsDownloadDirChooseButton
+                    | HitTarget::SettingsDownloadDirResetButton
+            );
+            draw_row_chrome(dl_rc, false, dl_hov);
+            let dl_text_right = if narrow {
+                dl_rc.right - self.layout.scale(10)
+            } else {
+                (self.layout.st_dl_dir_choose_btn_rect.left - self.layout.scale(12))
+                    .max(dl_rc.left + 80)
+            };
+            let mut dl_lbl = RECT {
+                left: dl_rc.left + self.layout.scale(12),
+                top: dl_rc.top + self.layout.scale(10),
+                right: dl_text_right,
+                bottom: dl_rc.top + self.layout.scale(32),
+            };
+            draw_text_line(
+                hdc,
+                "Download location",
+                &mut dl_lbl,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let dl_path_str = if eff.custom_download_dir.trim().is_empty() {
+                "Default (Windows Downloads folder)"
+            } else {
+                eff.custom_download_dir.as_str()
+            };
+            let mut dl_desc = RECT {
+                left: dl_rc.left + self.layout.scale(12),
+                top: dl_rc.top + self.layout.scale(32),
+                right: dl_text_right,
+                bottom: dl_rc.top + self.layout.scale(54),
+            };
+            draw_text_line(
+                hdc,
+                dl_path_str,
+                &mut dl_desc,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            for (b_rc, b_lbl, hit_v) in [
+                (
+                    self.layout.st_dl_dir_choose_btn_rect,
+                    "Choose...",
+                    HitTarget::SettingsDownloadDirChooseButton,
+                ),
+                (
+                    self.layout.st_dl_dir_reset_btn_rect,
+                    "Reset",
+                    HitTarget::SettingsDownloadDirResetButton,
+                ),
+            ] {
+                let hov = self.hover_target == hit_v;
+                draw_round_box(
+                    hdc,
+                    b_rc,
+                    self.layout.scale(7),
+                    if hov { pal.bg_btn_hover } else { pal.bg_input },
+                    if hov { pal.accent } else { pal.border_subtle },
+                );
+                let mut tr = b_rc;
+                draw_text_line(
+                    hdc,
+                    b_lbl,
+                    &mut tr,
+                    self.fonts.small_font,
+                    pal.text_primary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
         }
 
         if effective_extra == Some(4) {
@@ -26705,6 +27379,8 @@ impl BrowserApp {
         self.history_panel_open = false;
         self.downloads_panel_open = false;
         self.memory_panel_open = false;
+        self.command_palette_open = false;
+        self.qr_popup_open = false;
         self.tab_search_open = !self.tab_search_open;
         if self.tab_search_open {
             self.tab_search_query.clear();
@@ -26715,6 +27391,333 @@ impl BrowserApp {
             );
         }
         self.recompute_layout();
+    }
+
+    pub fn save_current_page(&mut self) {
+        let Some(url) = self
+            .tabs
+            .active_tab()
+            .copyable_http_url()
+            .map(str::to_string)
+        else {
+            return;
+        };
+        let _ = url;
+        if let Some(path) = pick_html_file_dialog(self.hwnd, true) {
+            let sink = self.event_sink();
+            let _ = self.webview_host.save_active_page_as_html(path, sink);
+        }
+    }
+
+    pub fn open_qr_popup_for_url(&mut self, url: String) {
+        self.bookmarks_panel_open = false;
+        self.history_panel_open = false;
+        self.downloads_panel_open = false;
+        self.memory_panel_open = false;
+        self.tab_search_open = false;
+        self.command_palette_open = false;
+        self.qr_popup_url = url.clone();
+        self.qr_popup_matrix = crate::qr::encode_qr(&url);
+        self.qr_popup_open = true;
+        self.recompute_layout();
+    }
+
+    pub fn close_qr_popup(&mut self) {
+        self.qr_popup_open = false;
+        self.qr_popup_matrix = None;
+        self.layout.qr_card_rect = RECT::default();
+        self.layout.qr_close_btn_rect = RECT::default();
+        self.recompute_layout();
+    }
+
+    pub fn open_command_palette(&mut self) {
+        self.bookmarks_panel_open = false;
+        self.history_panel_open = false;
+        self.downloads_panel_open = false;
+        self.memory_panel_open = false;
+        self.tab_search_open = false;
+        self.qr_popup_open = false;
+        self.command_palette_open = !self.command_palette_open;
+        if self.command_palette_open {
+            self.command_palette_query.clear();
+            self.command_palette_selected = 0;
+        }
+        self.recompute_layout();
+    }
+
+    pub fn close_command_palette(&mut self) {
+        self.command_palette_open = false;
+        self.layout.cmd_palette_card_rect = RECT::default();
+        self.layout.cmd_palette_item_rects.clear();
+        self.recompute_layout();
+    }
+
+    fn filtered_command_palette_items(&self) -> Vec<(&'static str, &'static str, usize)> {
+        let all: [(&'static str, &'static str, usize); 14] = [
+            ("New Tab", "Ctrl+T", 0),
+            ("New Private Window", "", 1),
+            ("Split View", "Alt+V", 2),
+            ("Reader Mode", "Alt+R", 3),
+            ("Capture Screenshot", "Ctrl+Shift+S", 4),
+            ("Save Page As...", "Ctrl+S", 5),
+            ("Show QR Code for Current URL", "", 6),
+            ("Bookmarks", "Ctrl+Shift+O", 7),
+            ("History", "Ctrl+H", 8),
+            ("Downloads", "Ctrl+J", 9),
+            ("Tab & Memory", "Ctrl+Shift+M", 10),
+            ("Settings", "Ctrl+,", 11),
+            ("Toggle Bookmarks Bar", "Ctrl+Shift+B", 12),
+            ("Toggle Full Screen", "F11", 13),
+        ];
+        let q = self.command_palette_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return all.to_vec();
+        }
+        all.iter()
+            .copied()
+            .filter(|(lbl, sc, _)| {
+                lbl.to_ascii_lowercase().contains(&q) || sc.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn execute_command_palette_action(&mut self, action_id: usize) {
+        match action_id {
+            0 => self.create_new_tab(),
+            1 => self.launch_private_window(),
+            2 => self.toggle_split_view(None),
+            3 => self.toggle_reader_mode(),
+            4 => self.capture_screenshot(),
+            5 => self.save_current_page(),
+            6 => {
+                if let Some(u) = self
+                    .tabs
+                    .active_tab()
+                    .copyable_http_url()
+                    .map(str::to_string)
+                {
+                    self.open_qr_popup_for_url(u);
+                }
+            }
+            7 => self.open_bookmarks_panel(),
+            8 => self.open_history_panel(),
+            9 => self.open_downloads_panel(),
+            10 => self.open_memory_panel(),
+            11 => self.open_settings_panel(),
+            12 => self.toggle_bookmarks_bar(),
+            13 => self.toggle_fullscreen(),
+            _ => {}
+        }
+    }
+
+    fn paint_qr_popup(&mut self, hdc: HDC, fp_rect: RECT) {
+        let pal = self.palette();
+        self.layout.qr_card_rect = fp_rect;
+        draw_round_box(
+            hdc,
+            fp_rect,
+            self.layout.scale(14),
+            pal.bg_card,
+            pal.border_subtle,
+        );
+        let pad = self.layout.scale(16);
+        let mut hdr_rc = RECT {
+            left: fp_rect.left + pad,
+            top: fp_rect.top + self.layout.scale(10),
+            right: fp_rect.right - self.layout.scale(48),
+            bottom: fp_rect.top + self.layout.scale(34),
+        };
+        draw_text_line(
+            hdc,
+            "QR Code",
+            &mut hdr_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let close_sz = self.layout.scale(26);
+        let close_rc = RECT {
+            left: fp_rect.right - pad - close_sz,
+            top: fp_rect.top + self.layout.scale(10),
+            right: fp_rect.right - pad,
+            bottom: fp_rect.top + self.layout.scale(10) + close_sz,
+        };
+        self.layout.qr_close_btn_rect = close_rc;
+        let close_hov = self.hover_target == HitTarget::QrCloseButton;
+        if close_hov {
+            draw_round_box(
+                hdc,
+                close_rc,
+                self.layout.scale(6),
+                pal.bg_btn_hover,
+                pal.border_subtle,
+            );
+        }
+        let mut x_rc = close_rc;
+        draw_text_line(
+            hdc,
+            "×",
+            &mut x_rc,
+            self.fonts.ui_font,
+            pal.text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let box_sz = self.layout.scale(220);
+        let box_left = fp_rect.left + ((fp_rect.right - fp_rect.left) - box_sz) / 2;
+        let box_top = fp_rect.top + self.layout.scale(44);
+        let white_rc = RECT {
+            left: box_left,
+            top: box_top,
+            right: box_left + box_sz,
+            bottom: box_top + box_sz,
+        };
+        fill_solid_rect(hdc, white_rc, rgb(0xFF, 0xFF, 0xFF));
+        if let Some(ref qr) = self.qr_popup_matrix {
+            let quiet = 2usize;
+            let total_mods = qr.size + quiet * 2;
+            let cell = (box_sz / total_mods as i32).max(2);
+            let grid_px = cell * total_mods as i32;
+            let ox = box_left + (box_sz - grid_px) / 2;
+            let oy = box_top + (box_sz - grid_px) / 2;
+            for y in 0..qr.size {
+                for x in 0..qr.size {
+                    if qr.get(x, y) {
+                        let mr = RECT {
+                            left: ox + ((x + quiet) as i32) * cell,
+                            top: oy + ((y + quiet) as i32) * cell,
+                            right: ox + ((x + quiet + 1) as i32) * cell,
+                            bottom: oy + ((y + quiet + 1) as i32) * cell,
+                        };
+                        fill_solid_rect(hdc, mr, rgb(0x11, 0x11, 0x16));
+                    }
+                }
+            }
+        }
+        let mut url_rc = RECT {
+            left: fp_rect.left + pad,
+            top: white_rc.bottom + self.layout.scale(10),
+            right: fp_rect.right - pad,
+            bottom: fp_rect.bottom - self.layout.scale(10),
+        };
+        draw_text_line(
+            hdc,
+            &self.qr_popup_url,
+            &mut url_rc,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+
+    fn paint_command_palette(&mut self, hdc: HDC, fp_rect: RECT) {
+        let pal = self.palette();
+        self.layout.cmd_palette_card_rect = fp_rect;
+        self.layout.cmd_palette_item_rects.clear();
+        draw_round_box(
+            hdc,
+            fp_rect,
+            self.layout.scale(14),
+            pal.bg_card,
+            pal.border_subtle,
+        );
+        let pad = self.layout.scale(12);
+        let inp_rc = RECT {
+            left: fp_rect.left + pad,
+            top: fp_rect.top + pad,
+            right: fp_rect.right - pad,
+            bottom: fp_rect.top + pad + self.layout.scale(34),
+        };
+        draw_round_box(hdc, inp_rc, self.layout.scale(8), pal.bg_input, pal.accent);
+        let mut q_rc = RECT {
+            left: inp_rc.left + self.layout.scale(10),
+            top: inp_rc.top,
+            right: inp_rc.right - self.layout.scale(10),
+            bottom: inp_rc.bottom,
+        };
+        let q_text = if self.command_palette_query.is_empty() {
+            "Type a command..."
+        } else {
+            self.command_palette_query.as_str()
+        };
+        draw_text_line(
+            hdc,
+            q_text,
+            &mut q_rc,
+            self.fonts.ui_font,
+            if self.command_palette_query.is_empty() {
+                pal.text_secondary
+            } else {
+                pal.text_primary
+            },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let items = self.filtered_command_palette_items();
+        let row_h = self.layout.scale(32);
+        let mut cur_y = inp_rc.bottom + self.layout.scale(8);
+        for (i, (lbl, sc, _)) in items.iter().enumerate() {
+            if cur_y + row_h > fp_rect.bottom - pad {
+                break;
+            }
+            let r_rc = RECT {
+                left: fp_rect.left + pad,
+                top: cur_y,
+                right: fp_rect.right - pad,
+                bottom: cur_y + row_h,
+            };
+            self.layout.cmd_palette_item_rects.push(r_rc);
+            let sel = i == self.command_palette_selected;
+            let hov = self.hover_target == HitTarget::CommandPaletteItem(i);
+            if sel || hov {
+                draw_round_box(
+                    hdc,
+                    r_rc,
+                    self.layout.scale(7),
+                    if sel {
+                        pal.accent_subtle
+                    } else {
+                        pal.bg_btn_hover
+                    },
+                    if sel { pal.accent } else { pal.bg_btn_hover },
+                );
+            }
+            let sc_w = self.layout.scale(96);
+            let mut l_rc = RECT {
+                left: r_rc.left + self.layout.scale(10),
+                top: r_rc.top,
+                right: r_rc.right - sc_w - self.layout.scale(8),
+                bottom: r_rc.bottom,
+            };
+            draw_text_line(
+                hdc,
+                lbl,
+                &mut l_rc,
+                self.fonts.ui_font,
+                if sel { pal.accent } else { pal.text_primary },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            if !sc.is_empty() {
+                let mut s_rc = RECT {
+                    left: l_rc.right,
+                    top: r_rc.top,
+                    right: r_rc.right - self.layout.scale(10),
+                    bottom: r_rc.bottom,
+                };
+                draw_text_line(
+                    hdc,
+                    sc,
+                    &mut s_rc,
+                    self.fonts.small_font,
+                    pal.text_secondary,
+                    windows::Win32::Graphics::Gdi::DT_RIGHT
+                        | DT_VCENTER
+                        | DT_SINGLELINE
+                        | DT_NOPREFIX,
+                );
+            }
+            cur_y += row_h + self.layout.scale(2);
+        }
     }
 
     fn paint_tab_search_panel(&self, hdc: HDC, fp_rect: RECT) {
@@ -26959,6 +27962,102 @@ fn pick_html_file_dialog(owner: HWND, save: bool) -> Option<std::path::PathBuf> 
         .unwrap_or(file_buf.len());
     Some(std::path::PathBuf::from(String::from_utf16_lossy(
         &file_buf[..nul],
+    )))
+}
+
+fn pick_color_dialog(owner: HWND, initial_rgb: u32) -> Option<u32> {
+    #[repr(C)]
+    #[allow(non_snake_case, clippy::upper_case_acronyms)]
+    struct CHOOSECOLORW {
+        lStructSize: u32,
+        hwndOwner: HWND,
+        hInstance: isize,
+        rgbResult: u32,
+        lpCustColors: *mut u32,
+        Flags: u32,
+        lCustData: isize,
+        lpfnHook: isize,
+        lpTemplateName: *const u16,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn ChooseColorW(lpcc: *mut CHOOSECOLORW) -> i32;
+    }
+    let init_cref =
+        ((initial_rgb & 0xFF) << 16) | (initial_rgb & 0xFF00) | ((initial_rgb >> 16) & 0xFF);
+    let mut custom_colors = [init_cref; 16];
+    let mut cc = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        hInstance: 0,
+        rgbResult: init_cref,
+        lpCustColors: custom_colors.as_mut_ptr(),
+        Flags: 0x0000_0001 | 0x0000_0002, // CC_RGBINIT | CC_FULLOPEN
+        lCustData: 0,
+        lpfnHook: 0,
+        lpTemplateName: std::ptr::null(),
+    };
+    let ok = unsafe { ChooseColorW(&mut cc) };
+    if ok == 0 {
+        return None;
+    }
+    let cref = cc.rgbResult;
+    let r = cref & 0xFF;
+    let g = (cref >> 8) & 0xFF;
+    let b = (cref >> 16) & 0xFF;
+    Some((r << 16) | (g << 8) | b)
+}
+
+fn pick_folder_dialog(owner: HWND) -> Option<std::path::PathBuf> {
+    #[repr(C)]
+    #[allow(non_snake_case, clippy::upper_case_acronyms)]
+    struct BROWSEINFOW {
+        hwndOwner: HWND,
+        pidlRoot: *const std::ffi::c_void,
+        pszDisplayName: *mut u16,
+        lpszTitle: *const u16,
+        ulFlags: u32,
+        lpfn: isize,
+        lParam: isize,
+        iImage: i32,
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut std::ffi::c_void;
+        fn SHGetPathFromIDListW(pidl: *const std::ffi::c_void, pszPath: *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+    }
+    let title: Vec<u16> = "Select download folder\0".encode_utf16().collect();
+    let mut disp = [0u16; 260];
+    let mut bi = BROWSEINFOW {
+        hwndOwner: owner,
+        pidlRoot: std::ptr::null(),
+        pszDisplayName: disp.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: 0x0001 | 0x0040, // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE
+        lpfn: 0,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut path_buf = [0u16; 1024];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl) };
+    if ok == 0 {
+        return None;
+    }
+    let nul = path_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(path_buf.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &path_buf[..nul],
     )))
 }
 
@@ -28319,6 +29418,7 @@ mod gdip {
                 rgb(0x36, 0x62, 0x9E),
                 rgb(0x28, 0x4C, 0x7E),
             ),
+            BrowserTheme::Custom => return false,
         };
         unsafe {
             let mut gfx: usize = 0;
@@ -29316,6 +30416,44 @@ impl BrowserApp {
                 right: fp_left + fp_w,
                 bottom: fp_top + fp_h,
             })
+        } else if self.command_palette_open {
+            let width = (self.layout.client_rect.right - self.layout.client_rect.left).max(320);
+            let height = (self.layout.client_rect.bottom - self.layout.client_rect.top).max(240);
+            let fp_w = self
+                .layout
+                .scale(440)
+                .min((width - self.layout.scale(24)).max(260));
+            let fp_top = self.layout.nav_bar_rect.bottom + self.layout.scale(18);
+            let fp_h = self
+                .layout
+                .scale(380)
+                .min((height - fp_top - self.layout.scale(16)).max(180));
+            let fp_left = ((width - fp_w) / 2).max(self.layout.scale(12));
+            Some(RECT {
+                left: fp_left,
+                top: fp_top,
+                right: fp_left + fp_w,
+                bottom: fp_top + fp_h,
+            })
+        } else if self.qr_popup_open {
+            let width = (self.layout.client_rect.right - self.layout.client_rect.left).max(320);
+            let height = (self.layout.client_rect.bottom - self.layout.client_rect.top).max(240);
+            let fp_w = self
+                .layout
+                .scale(292)
+                .min((width - self.layout.scale(24)).max(220));
+            let fp_top = self.layout.nav_bar_rect.bottom + self.layout.scale(18);
+            let fp_h = self
+                .layout
+                .scale(310)
+                .min((height - fp_top - self.layout.scale(16)).max(220));
+            let fp_left = ((width - fp_w) / 2).max(self.layout.scale(12));
+            Some(RECT {
+                left: fp_left,
+                top: fp_top,
+                right: fp_left + fp_w,
+                bottom: fp_top + fp_h,
+            })
         } else {
             None
         }
@@ -29519,7 +30657,7 @@ extern "system" fn library_panel_wnd_proc(
             let mem_bmp = unsafe { CreateCompatibleBitmap(hdc, w, h) };
             let old_bmp = unsafe { SelectObject(mem_dc, HGDIOBJ(mem_bmp.0)) };
             if !app_ptr.is_null() {
-                let app = unsafe { &*app_ptr };
+                let app = unsafe { &mut *app_ptr };
                 let pal = app.palette();
                 fill_solid_rect(mem_dc, cr, pal.bg_card);
                 if let Some(fp_rect) = app.active_library_panel_rect() {
@@ -29544,6 +30682,10 @@ extern "system" fn library_panel_wnd_proc(
                         app.paint_dns_popup(mem_dc);
                     } else if app.tab_search_open {
                         app.paint_tab_search_panel(mem_dc, fp_rect);
+                    } else if app.command_palette_open {
+                        app.paint_command_palette(mem_dc, fp_rect);
+                    } else if app.qr_popup_open {
+                        app.paint_qr_popup(mem_dc, fp_rect);
                     }
                     unsafe {
                         let _ = windows::Win32::Graphics::Gdi::SetViewportOrgEx(mem_dc, 0, 0, None);

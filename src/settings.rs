@@ -110,6 +110,7 @@ pub enum BrowserTheme {
     #[default]
     Graphite,
     Midnight,
+    Custom,
 }
 
 impl BrowserTheme {
@@ -117,6 +118,7 @@ impl BrowserTheme {
         match self {
             Self::Graphite => "graphite",
             Self::Midnight => "midnight",
+            Self::Custom => "custom",
         }
     }
 
@@ -124,6 +126,7 @@ impl BrowserTheme {
         match tag.trim() {
             "graphite" => Some(Self::Graphite),
             "midnight" => Some(Self::Midnight),
+            "custom" => Some(Self::Custom),
             _ => None,
         }
     }
@@ -132,14 +135,65 @@ impl BrowserTheme {
         match self {
             Self::Graphite => "Graphite",
             Self::Midnight => "Midnight",
+            Self::Custom => "Custom",
         }
     }
 
     pub fn toggle(self) -> Self {
         match self {
             Self::Graphite => Self::Midnight,
-            Self::Midnight => Self::Graphite,
+            Self::Midnight => Self::Custom,
+            Self::Custom => Self::Graphite,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustomThemeColors {
+    pub bg_base: u32,
+    pub bg_surface: u32,
+    pub accent: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+}
+
+impl Default for CustomThemeColors {
+    fn default() -> Self {
+        Self {
+            bg_base: 0x16161E,
+            bg_surface: 0x222230,
+            accent: 0x9B87F5,
+            text_primary: 0xF1F1F7,
+            text_secondary: 0xA6A6C0,
+        }
+    }
+}
+
+impl CustomThemeColors {
+    pub fn to_tag(self) -> String {
+        format!(
+            "{:06x},{:06x},{:06x},{:06x},{:06x}",
+            self.bg_base & 0xFFFFFF,
+            self.bg_surface & 0xFFFFFF,
+            self.accent & 0xFFFFFF,
+            self.text_primary & 0xFFFFFF,
+            self.text_secondary & 0xFFFFFF
+        )
+    }
+
+    pub fn from_tag(raw: &str) -> Option<Self> {
+        let parts: Vec<&str> = raw.trim().split(',').collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let parse_hex = |s: &str| u32::from_str_radix(s.trim().trim_start_matches('#'), 16).ok();
+        Some(Self {
+            bg_base: parse_hex(parts[0])? & 0xFFFFFF,
+            bg_surface: parse_hex(parts[1])? & 0xFFFFFF,
+            accent: parse_hex(parts[2])? & 0xFFFFFF,
+            text_primary: parse_hex(parts[3])? & 0xFFFFFF,
+            text_secondary: parse_hex(parts[4])? & 0xFFFFFF,
+        })
     }
 }
 
@@ -263,6 +317,10 @@ pub struct BrowserSettings {
     pub dns_mode: DnsMode,
     /// Delay before background tabs are parked (Default: `Immediate`).
     pub auto_park_delay: AutoParkDelay,
+    /// User-defined custom theme colors when `theme == BrowserTheme::Custom`.
+    pub custom_theme_colors: CustomThemeColors,
+    /// Optional custom download folder path (empty = Windows Downloads folder).
+    pub custom_download_dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +414,8 @@ impl Default for BrowserSettings {
             custom_engines: Vec::new(),
             dns_mode: DnsMode::System,
             auto_park_delay: AutoParkDelay::Immediate,
+            custom_theme_colors: CustomThemeColors::default(),
+            custom_download_dir: String::new(),
         }
     }
 }
@@ -411,6 +471,21 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
         "PREF\tauto_park_delay\t{}\n",
         settings.auto_park_delay.as_tag()
     ));
+    body.push_str(&format!(
+        "PREF\tcustom_theme_colors\t{}\n",
+        settings.custom_theme_colors.to_tag()
+    ));
+    if !settings.custom_download_dir.trim().is_empty() {
+        let clean_dl: String = settings
+            .custom_download_dir
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if !clean_dl.is_empty() {
+            body.push_str(&format!("PREF\tcustom_download_dir\t{clean_dl}\n"));
+        }
+    }
     body.push_str(&format!(
         "PREF\tshow_bookmarks_bar\t{}\n",
         if settings.show_bookmarks_bar { 1 } else { 0 }
@@ -750,6 +825,19 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                 parsed.auto_park_delay = delay;
                 saw_any_pref = true;
             }
+            "custom_theme_colors" => {
+                if let Some(colors) = CustomThemeColors::from_tag(val) {
+                    parsed.custom_theme_colors = colors;
+                    saw_any_pref = true;
+                }
+            }
+            "custom_download_dir" => {
+                let clean: String = val.trim().chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    parsed.custom_download_dir = clean;
+                    saw_any_pref = true;
+                }
+            }
             "show_bookmarks_bar" => {
                 let Some(flag) = parse_bool_flag(val) else {
                     return SettingsLoadOutcome::InvalidOrIncompatible {
@@ -944,6 +1032,8 @@ mod tests {
             custom_engines: Vec::new(),
             dns_mode: DnsMode::Cloudflare,
             auto_park_delay: AutoParkDelay::FiveMinutes,
+            custom_theme_colors: CustomThemeColors::default(),
+            custom_download_dir: String::new(),
         };
         store
             .apply_and_save(&tmp_dir, custom.clone())
@@ -992,6 +1082,8 @@ mod tests {
             custom_engines: Vec::new(),
             dns_mode: DnsMode::System,
             auto_park_delay: AutoParkDelay::Immediate,
+            custom_theme_colors: CustomThemeColors::default(),
+            custom_download_dir: String::new(),
         };
         store
             .apply_and_save(&tmp_dir, saved_initial.clone())
@@ -1017,6 +1109,8 @@ mod tests {
             custom_engines: Vec::new(),
             dns_mode: DnsMode::Cloudflare,
             auto_park_delay: AutoParkDelay::FifteenMinutes,
+            custom_theme_colors: CustomThemeColors::default(),
+            custom_download_dir: String::new(),
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");
