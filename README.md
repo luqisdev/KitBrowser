@@ -35,7 +35,21 @@
 
 - **Unit & Regression Tests:** `cargo test` passes **60/60 tests**; `test_session_login.py` passes **7/7** session checks (`env_create_count: 1`).
 - **Cold Blank Startup & Settings:** **0** attributable WebView2 processes.
-- **Simple-Page Memory Breakdown (5-Run Medians, Private Working Set):** Measured on [simple.html](benchmarks/public/fixtures/simple.html) via [measure_process_breakdown.py](benchmarks/public/measure_process_breakdown.py).
+
+### Live 4-Browser Memory Comparison (3-Run Medians, Windows x64)
+
+Measured on the same Windows x64 workstation with isolated profiles using **Private Memory (`PrivateMemorySize64`, MiB)** across each browser's full process tree on [simple.html](benchmarks/public/fixtures/simple.html):
+
+| Browser (3-Run Median) | Cold Blank Startup | 1 Loaded Tab | 5 Open Tabs |
+|---|---|---|---|
+| **KitBrowser `v1.5.1`** | **3.80 MiB** (1 proc) | **150.16 MiB** (7 procs) | **157.09 MiB** (7 procs) |
+| **Brave `159.1.101.68`** | 191.29 MiB (7 procs) | 201.88 MiB (7 procs) | 285.66 MiB (11 procs) |
+| **Google Chrome `159.0.8154.112`** | 351.74 MiB (13 procs) | 305.86 MiB (12 procs) | 402.41 MiB (16 procs) |
+| **Microsoft Edge `159.0.4402.78`** | 382.69 MiB (16 procs) | 396.07 MiB (16 procs) | 488.82 MiB (20 procs) |
+
+### Simple-Page Process Breakdown (`v1.5.1`, 5-Run Medians)
+
+Measured via [measure_process_breakdown.py](benchmarks/public/measure_process_breakdown.py) on [simple.html](benchmarks/public/fixtures/simple.html) (Private Working Set, MiB):
 
 | Stage (5-Run Median) | Host (`kitbw.exe`) | Browser | GPU | Renderer (1) | Other WV2 | Total PWS (WV2 Count) |
 |---|---|---|---|---|---|---|
