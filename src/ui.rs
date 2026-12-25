@@ -72,7 +72,8 @@ use crate::session::{
     load_session, remove_saved_session, save_session_atomic,
 };
 use crate::settings::{
-    AnimationMode, BrowserSettings, BrowserTheme, SearchEngine, SettingsLoadOutcome, SettingsStore,
+    AnimationMode, AutoParkDelay, BrowserSettings, BrowserTheme, SearchEngine, SettingsLoadOutcome,
+    SettingsStore,
 };
 use crate::shortcuts::NewTabShortcutsStore;
 use crate::tabs::{MAX_TAB_HISTORY_ENTRIES, TabId, TabManager, TabVisualState};
@@ -93,6 +94,8 @@ type SearchSuggestResultSlot = std::sync::Arc<std::sync::Mutex<Option<(u64, Stri
 const WM_APP_DNS_STATUS_CHANGED: u32 = WM_USER + 46;
 const TIMER_AUTO_UPDATE_CHECK: usize = 201;
 const TIMER_DNS_ENV_RETRY: usize = 202;
+const TIMER_AUTO_PARK: usize = 203;
+const TIMER_TAB_HOVER_CARD: usize = 204;
 
 const ID_EDIT_ADDRESS: usize = 1001;
 const ID_EDIT_NEWTAB_SEARCH: usize = 1002;
@@ -275,6 +278,7 @@ enum HitTarget {
     None,
     Tab(TabId),
     TabClose(TabId),
+    TabAudio(TabId),
     TabGroupChip(crate::tabs::TabGroupId),
     WorkspaceButton,
     CaptionMin,
@@ -298,6 +302,7 @@ enum HitTarget {
     FindNextButton,
     FindCloseButton,
     BookmarkStarButton,
+    ZoomBadgeButton,
     AddressSiteInfoButton,
     ToolbarDownloadBadge,
     BrowserMenuToggleButton,
@@ -356,6 +361,9 @@ enum HitTarget {
     SettingsAnimSystemButton,
     SettingsAnimOnButton,
     SettingsAnimOffButton,
+    SettingsAutoParkImmButton,
+    SettingsAutoPark5mButton,
+    SettingsAutoPark15mButton,
     SettingsPrivacyToggleHistoryButton,
     SettingsPrivacyToggleCookiesButton,
     SettingsPrivacyToggleCacheButton,
@@ -445,6 +453,7 @@ struct VisibleTabRects {
     tab_id: TabId,
     tab_index: usize,
     tab_rect: RECT,
+    audio_rect: RECT,
     close_rect: RECT,
 }
 
@@ -504,6 +513,7 @@ struct LayoutMetrics {
     address_pill_rect: RECT,
     address_site_info_rect: RECT,
     address_edit_rect: RECT,
+    zoom_badge_rect: RECT,
     star_btn_rect: RECT,
     toolbar_dl_badge_rect: RECT,
     browser_menu_btn_rect: RECT,
@@ -591,6 +601,10 @@ struct LayoutMetrics {
     dns_popup_settings_link_rect: RECT,
     st_row_offer_restore_rect: RECT,
     st_offer_restore_toggle_btn_rect: RECT,
+    st_row_auto_park_rect: RECT,
+    st_park_imm_btn_rect: RECT,
+    st_park_5m_btn_rect: RECT,
+    st_park_15m_btn_rect: RECT,
     st_row_ask_download_rect: RECT,
     st_ask_download_toggle_btn_rect: RECT,
     find_pill_rect: RECT,
@@ -899,6 +913,11 @@ pub struct BrowserApp {
     addr_suggest_last_preview: Option<String>,
     addr_suggest_class_registered: bool,
     suppress_edit_change: bool,
+    auto_park_deadlines: std::collections::HashMap<TabId, Instant>,
+    tab_hover_hwnd: HWND,
+    tab_hover_class_registered: bool,
+    tab_hover_candidate_id: Option<TabId>,
+    tab_hover_shown_id: Option<TabId>,
     pub telemetry: TelemetryLogger,
     pub bench_opts: BenchOptions,
     verify_step: usize,
@@ -1424,6 +1443,11 @@ impl BrowserApp {
             addr_suggest_last_preview: None,
             addr_suggest_class_registered: false,
             suppress_edit_change: false,
+            auto_park_deadlines: std::collections::HashMap::new(),
+            tab_hover_hwnd: HWND::default(),
+            tab_hover_class_registered: false,
+            tab_hover_candidate_id: None,
+            tab_hover_shown_id: None,
             telemetry,
             bench_opts,
             verify_step: 0,
@@ -2270,6 +2294,17 @@ impl BrowserApp {
         if std::env::args().any(|a| a == "--reopen-session") && self.pending_session_offer.is_some()
         {
             self.restore_offered_session();
+        } else {
+            let mut args_it = std::env::args().skip(1);
+            while let Some(arg) = args_it.next() {
+                if arg == "--open-url"
+                    && let Some(u) = args_it.next()
+                    && crate::session::is_valid_restorable_http_url(&u)
+                {
+                    self.navigate_active_tab(u);
+                    break;
+                }
+            }
         }
 
         let has_explicit_feed = std::env::var("KITBW_UPDATE_FEED_URL")
@@ -2961,10 +2996,24 @@ impl BrowserApp {
                     right: c_right,
                     bottom: t_rect.top + ((tab_bottom - tab_top) + close_size) / 2,
                 };
+                let show_audio = (tab.is_playing_audio || tab.is_muted)
+                    && (t_rect.right - t_rect.left) >= self.layout.scale(68);
+                let a_rect = if show_audio {
+                    let a_right = c_rect.left - self.layout.scale(2);
+                    RECT {
+                        left: (a_right - close_size).max(t_rect.left + self.layout.scale(20)),
+                        top: c_rect.top,
+                        right: a_right,
+                        bottom: c_rect.bottom,
+                    }
+                } else {
+                    RECT::default()
+                };
                 self.layout.tab_rects.push(VisibleTabRects {
                     tab_id: tab.id,
                     tab_index: idx,
                     tab_rect: t_rect,
+                    audio_rect: a_rect,
                     close_rect: c_rect,
                 });
                 cursor_x += anim_w + tab_gap;
@@ -3096,10 +3145,24 @@ impl BrowserApp {
                         right: c_right,
                         bottom: t_rect.top + ((tab_bottom - tab_top) + close_size) / 2,
                     };
+                    let show_audio = (tab.is_playing_audio || tab.is_muted)
+                        && (t_rect.right - t_rect.left) >= self.layout.scale(68);
+                    let a_rect = if show_audio {
+                        let a_right = c_rect.left - self.layout.scale(2);
+                        RECT {
+                            left: (a_right - close_size).max(t_rect.left + self.layout.scale(20)),
+                            top: c_rect.top,
+                            right: a_right,
+                            bottom: c_rect.bottom,
+                        }
+                    } else {
+                        RECT::default()
+                    };
                     self.layout.tab_rects.push(VisibleTabRects {
                         tab_id: tab.id,
                         tab_index: idx,
                         tab_rect: t_rect,
+                        audio_rect: a_rect,
                         close_rect: c_rect,
                     });
                 }
@@ -3254,12 +3317,32 @@ impl BrowserApp {
             bottom: star_y + star_size,
         };
 
+        let zoom_pct = self.active_site_zoom_pct();
+        if zoom_pct != 100 && pill_w >= self.layout.scale(240) {
+            let zb_w = self.layout.scale(42);
+            let zb_h = self.layout.scale(20);
+            let zb_y = pill_y + (pill_h - zb_h) / 2;
+            let zb_right = self.layout.star_btn_rect.left - self.layout.scale(4);
+            self.layout.zoom_badge_rect = RECT {
+                left: (zb_right - zb_w).max(self.layout.address_pill_rect.left + 36),
+                top: zb_y,
+                right: zb_right,
+                bottom: zb_y + zb_h,
+            };
+        } else {
+            self.layout.zoom_badge_rect = RECT::default();
+        }
+
         let edit_h = self.layout.scale(20);
         let edit_y = pill_y + (pill_h - edit_h) / 2;
         let badge_w = self.layout.scale(36).min((pill_w / 5).max(26));
         let edit_left = self.layout.address_pill_rect.left + badge_w;
-        let edit_right =
-            (self.layout.star_btn_rect.left - self.layout.scale(6)).max(edit_left + 20);
+        let right_anchor = if self.layout.zoom_badge_rect.right > self.layout.zoom_badge_rect.left {
+            self.layout.zoom_badge_rect.left
+        } else {
+            self.layout.star_btn_rect.left
+        };
+        let edit_right = (right_anchor - self.layout.scale(6)).max(edit_left + 20);
         self.layout.address_edit_rect = RECT {
             left: edit_left,
             top: edit_y,
@@ -4191,9 +4274,52 @@ impl BrowserApp {
                     bottom: tog_y + ctl_h,
                 };
                 cur_y += row_h + row_gap;
+
+                self.layout.st_row_auto_park_rect = RECT {
+                    left: mp.left,
+                    top: cur_y,
+                    right: mp.right,
+                    bottom: cur_y + row_h,
+                };
+                let p_gap = self.layout.scale(4);
+                let p_w = self.layout.scale(68).min(((mp_w - p_gap * 4) / 3).max(46));
+                let p_tot = p_w * 3 + p_gap * 2;
+                let p_left = if narrow {
+                    mp.left + self.layout.scale(10)
+                } else {
+                    mp.right - p_tot - self.layout.scale(6)
+                };
+                let p_y = if narrow {
+                    cur_y + row_h - ctl_h - self.layout.scale(10)
+                } else {
+                    cur_y + (row_h - ctl_h) / 2
+                };
+                self.layout.st_park_imm_btn_rect = RECT {
+                    left: p_left,
+                    top: p_y,
+                    right: p_left + p_w,
+                    bottom: p_y + ctl_h,
+                };
+                self.layout.st_park_5m_btn_rect = RECT {
+                    left: p_left + p_w + p_gap,
+                    top: p_y,
+                    right: p_left + p_w * 2 + p_gap,
+                    bottom: p_y + ctl_h,
+                };
+                self.layout.st_park_15m_btn_rect = RECT {
+                    left: p_left + (p_w + p_gap) * 2,
+                    top: p_y,
+                    right: p_left + p_tot,
+                    bottom: p_y + ctl_h,
+                };
+                cur_y += row_h + row_gap;
             } else {
                 self.layout.st_row_offer_restore_rect = RECT::default();
                 self.layout.st_offer_restore_toggle_btn_rect = RECT::default();
+                self.layout.st_row_auto_park_rect = RECT::default();
+                self.layout.st_park_imm_btn_rect = RECT::default();
+                self.layout.st_park_5m_btn_rect = RECT::default();
+                self.layout.st_park_15m_btn_rect = RECT::default();
             }
 
             if show_engine {
@@ -4568,6 +4694,10 @@ impl BrowserApp {
             self.layout.st_engine_bing_btn_rect = RECT::default();
             self.layout.st_row_offer_restore_rect = RECT::default();
             self.layout.st_offer_restore_toggle_btn_rect = RECT::default();
+            self.layout.st_row_auto_park_rect = RECT::default();
+            self.layout.st_park_imm_btn_rect = RECT::default();
+            self.layout.st_park_5m_btn_rect = RECT::default();
+            self.layout.st_park_15m_btn_rect = RECT::default();
             self.layout.st_row_ask_download_rect = RECT::default();
             self.layout.st_ask_download_toggle_btn_rect = RECT::default();
         }
@@ -6165,11 +6295,14 @@ impl BrowserApp {
         &mut self,
         path: &std::path::Path,
     ) -> Result<crate::bookmarks::BookmarkImportSummary, String> {
-        let html =
-            std::fs::read_to_string(path).map_err(|e| format!("Failed to read HTML file: {e}"))?;
-        let summary = self
-            .bookmarks
-            .import_bookmarks_html(&self._profile_guard.user_data_folder, &html)?;
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("Failed to read file: {e}"))?;
+        let summary = if raw.trim_start().starts_with('{') {
+            self.bookmarks
+                .import_bookmarks_chromium_json(&self._profile_guard.user_data_folder, &raw)?
+        } else {
+            self.bookmarks
+                .import_bookmarks_html(&self._profile_guard.user_data_folder, &raw)?
+        };
         let msg = format!(
             "Imported {} ({} duplicate, {} invalid skipped)",
             summary.imported_count, summary.duplicate_skipped, summary.invalid_skipped
@@ -6187,6 +6320,96 @@ impl BrowserApp {
         );
         self.recompute_layout();
         Ok(summary)
+    }
+
+    fn show_bookmarks_import_menu(&mut self) {
+        let (chrome_path, edge_path) = crate::bookmarks::detect_chromium_bookmark_paths();
+        let mut screen_pt = POINT {
+            x: self.layout.bm_panel_import_btn_rect.left,
+            y: self.layout.bm_panel_import_btn_rect.bottom,
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut screen_pt);
+            let Ok(hmenu) = windows::Win32::UI::WindowsAndMessaging::CreatePopupMenu() else {
+                return;
+            };
+            let chrome_label = pwstr_from_str(if chrome_path.is_some() {
+                "Import from Google Chrome"
+            } else {
+                "Import from Google Chrome (not found)"
+            });
+            let chrome_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if chrome_path.is_some() {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                chrome_flags,
+                1,
+                PCWSTR(chrome_label.as_ptr()),
+            );
+
+            let edge_label = pwstr_from_str(if edge_path.is_some() {
+                "Import from Microsoft Edge"
+            } else {
+                "Import from Microsoft Edge (not found)"
+            });
+            let edge_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if edge_path.is_some() {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                edge_flags,
+                2,
+                PCWSTR(edge_label.as_ptr()),
+            );
+
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_SEPARATOR,
+                0,
+                PCWSTR::null(),
+            );
+
+            let file_label = pwstr_from_str("Import from HTML or Bookmarks file...");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                    | windows::Win32::UI::WindowsAndMessaging::MF_ENABLED,
+                3,
+                PCWSTR(file_label.as_ptr()),
+            );
+
+            let cmd = windows::Win32::UI::WindowsAndMessaging::TrackPopupMenu(
+                hmenu,
+                windows::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD
+                    | windows::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN,
+                screen_pt.x,
+                screen_pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(hmenu);
+
+            let chosen = match cmd.0 {
+                1 => chrome_path,
+                2 => edge_path,
+                3 => pick_html_file_dialog(self.hwnd, false),
+                _ => None,
+            };
+            if let Some(p) = chosen {
+                if let Err(err) = self.import_bookmarks_html_from_path(&p) {
+                    self.bookmark_status_message = Some((err, true));
+                }
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
     }
 
     pub fn export_bookmarks_html_to_path(
@@ -7424,6 +7647,69 @@ impl BrowserApp {
         ok
     }
 
+    pub fn set_auto_park_delay(&mut self, delay: AutoParkDelay) -> bool {
+        let mut candidate = self.settings.effective();
+        candidate.auto_park_delay = delay;
+        let ok = self.apply_settings_candidate(
+            candidate,
+            &format!("Background tab parking set to {}.", delay.display_name()),
+            "set_auto_park_delay",
+        );
+        if ok && delay == AutoParkDelay::Immediate {
+            self.park_expired_auto_park_tabs(true);
+        }
+        ok
+    }
+
+    fn park_expired_auto_park_tabs(&mut self, force_all: bool) {
+        let now = Instant::now();
+        let expired: Vec<TabId> = self
+            .auto_park_deadlines
+            .iter()
+            .filter_map(|(&tid, &dl)| {
+                if force_all || dl <= now {
+                    Some(tid)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for tid in expired {
+            self.auto_park_deadlines.remove(&tid);
+            if tid != self.tabs.active_tab_id()
+                && !self.tabs.get_tab(tid).is_some_and(|t| t.keep_awake)
+                && self.webview_host.has_retained_controller(tid)
+            {
+                let release_env = !self.webview_host.reuse_environment()
+                    || (!self.any_tab_has_url_in_any_workspace()
+                        && self.webview_host.retained_controller_count() <= 1);
+                if let Some((src, title)) = self.webview_host.park_retained_tab(tid, release_env)
+                    && let Some(tab) = self.tabs.get_tab_mut(tid)
+                {
+                    if let Some(u) = src {
+                        tab.update_committed_url(u.clone());
+                        tab.address_draft = u;
+                    }
+                    if let Some(t) = title {
+                        tab.title = t;
+                    }
+                    tab.is_parked = true;
+                    tab.is_playing_audio = false;
+                }
+            }
+        }
+        if self.auto_park_deadlines.is_empty() && !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_AUTO_PARK);
+            }
+        }
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&self.layout.tab_strip_rect), false);
+            }
+        }
+    }
+
     pub fn set_animations_preference(&mut self, mode: AnimationMode) -> bool {
         let mut candidate = self.settings.effective();
         candidate.animations = mode;
@@ -7477,8 +7763,7 @@ impl BrowserApp {
             return (sel == 0, sel == 1, sel == 2, sel == 3);
         }
         let appearance_text = "appearance theme graphite midnight swatch color interface animations motion system on off";
-        let startup_text =
-            "on startup offer to restore tabs at startup show restore banner session snapshot";
+        let startup_text = "on startup offer to restore tabs at startup show restore banner session snapshot background tab parking immediate 5 min 15 min";
         let engine_text =
             "search engine default search engine bing google duckduckgo address bar new tab";
         let download_text =
@@ -10080,12 +10365,21 @@ impl BrowserApp {
         self.invalidate_active_find_for_navigation_or_switch("outgoing_tab_parked");
         self.cancel_nav_stall_timeout();
         let keep_awake = self.tabs.active_tab().keep_awake;
-        if !keep_awake {
+        let auto_park_delay_secs = if !keep_awake {
+            self.settings.effective().auto_park_delay.delay_secs()
+        } else {
+            None
+        };
+        let retain_temporarily = !keep_awake
+            && auto_park_delay_secs.is_some()
+            && self.webview_host.retained_controller_count() < 4;
+        let retain_in_host = keep_awake || retain_temporarily;
+        if !retain_in_host {
             self.mark_active_downloads_interrupted_on_controller_teardown("CONTROLLER_CLOSED");
         }
         if let Some((tab_id, live_src, live_title)) = self
             .webview_host
-            .park_or_retain_active_controller(keep_awake, release_env_if_no_pages)
+            .park_or_retain_active_controller(retain_in_host, release_env_if_no_pages)
         {
             let mut saved_x = 0.0;
             let mut saved_y = 0.0;
@@ -10105,7 +10399,7 @@ impl BrowserApp {
                     } else {
                         tab.pending_url = None;
                     }
-                    tab.is_parked = !keep_awake;
+                    tab.is_parked = !retain_in_host;
                 }
                 if let Some(s) = &tab.saved_scroll {
                     saved_x = s.scroll_x;
@@ -10113,9 +10407,27 @@ impl BrowserApp {
                 }
             }
             if keep_awake {
+                self.auto_park_deadlines.remove(&tab_id);
                 self.telemetry
                     .log_event("controller_retained_awake", &format!("\"tab_id\":{tab_id}"));
+            } else if let Some(delay_s) = auto_park_delay_secs
+                && retain_temporarily
+            {
+                self.auto_park_deadlines.insert(
+                    tab_id,
+                    Instant::now() + std::time::Duration::from_secs(delay_s),
+                );
+                if !self.hwnd.is_invalid() {
+                    unsafe {
+                        let _ = SetTimer(Some(self.hwnd), TIMER_AUTO_PARK, 10_000, None);
+                    }
+                }
+                self.telemetry.log_event(
+                    "controller_retained_delayed_park",
+                    &format!("\"tab_id\":{tab_id},\"delay_secs\":{delay_s}"),
+                );
             } else {
+                self.auto_park_deadlines.remove(&tab_id);
                 self.telemetry.log_event(
                     "controller_closed_and_parked",
                     &format!(
@@ -10131,6 +10443,7 @@ impl BrowserApp {
     fn activate_current_tab(&mut self) {
         self.cancel_pending_scroll_restore("activating_tab");
         let active_id = self.tabs.active_tab_id();
+        self.auto_park_deadlines.remove(&active_id);
         if self
             .webview_host
             .activate_retained_controller(active_id, self.layout.content_rect)
@@ -10572,11 +10885,13 @@ impl BrowserApp {
                                 controller,
                                 sink,
                                 &self.telemetry,
-                            ) && tab_id == active_id
-                                && epoch == active_epoch
-                            {
-                                self.tabs.active_tab_mut().set_error(err);
-                                self.sync_controls_with_active_tab(false);
+                            ) {
+                                if tab_id == active_id && epoch == active_epoch {
+                                    self.tabs.active_tab_mut().set_error(err);
+                                    self.sync_controls_with_active_tab(false);
+                                }
+                            } else if self.tabs.get_tab(tab_id).is_some_and(|t| t.is_muted) {
+                                let _ = self.webview_host.set_tab_muted(tab_id, true);
                             }
                         }
                         Err(err) => {
@@ -10668,6 +10983,31 @@ impl BrowserApp {
                         self.sync_controls_with_active_tab(false);
                     }
                     self.schedule_session_save();
+                }
+                WebViewEvent::AudioStateChanged {
+                    tab_id,
+                    epoch: _epoch,
+                    is_playing_audio,
+                    is_muted,
+                } => {
+                    if let Some(tab) = self.tabs.get_tab_mut(tab_id)
+                        && !tab.is_parked
+                    {
+                        let changed =
+                            tab.is_playing_audio != is_playing_audio || tab.is_muted != is_muted;
+                        tab.is_playing_audio = is_playing_audio;
+                        tab.is_muted = is_muted;
+                        if changed {
+                            self.recompute_layout();
+                            unsafe {
+                                let _ = InvalidateRect(
+                                    Some(self.hwnd),
+                                    Some(&self.layout.tab_strip_rect),
+                                    false,
+                                );
+                            }
+                        }
+                    }
                 }
                 WebViewEvent::HistoryChanged { tab_id, epoch } => {
                     if tab_id != self.tabs.active_tab_id() || epoch != self.tabs.current_epoch() {
@@ -11727,6 +12067,9 @@ impl BrowserApp {
             if pt_in_rect(vis.close_rect, pt) {
                 return HitTarget::TabClose(vis.tab_id);
             }
+            if vis.audio_rect.right > vis.audio_rect.left && pt_in_rect(vis.audio_rect, pt) {
+                return HitTarget::TabAudio(vis.tab_id);
+            }
             if pt_in_rect(vis.tab_rect, pt) {
                 return HitTarget::Tab(vis.tab_id);
             }
@@ -11753,6 +12096,11 @@ impl BrowserApp {
         }
         if pt_in_rect(self.layout.reload_btn_rect, pt) {
             return HitTarget::ReloadButton;
+        }
+        if self.layout.zoom_badge_rect.right > self.layout.zoom_badge_rect.left
+            && pt_in_rect(self.layout.zoom_badge_rect, pt)
+        {
+            return HitTarget::ZoomBadgeButton;
         }
         if pt_in_rect(self.layout.star_btn_rect, pt) {
             return HitTarget::BookmarkStarButton;
@@ -11992,6 +12340,15 @@ impl BrowserApp {
             if pt_in_rect(self.layout.st_anim_off_btn_rect, pt) {
                 return HitTarget::SettingsAnimOffButton;
             }
+            if pt_in_rect(self.layout.st_park_imm_btn_rect, pt) {
+                return HitTarget::SettingsAutoParkImmButton;
+            }
+            if pt_in_rect(self.layout.st_park_5m_btn_rect, pt) {
+                return HitTarget::SettingsAutoPark5mButton;
+            }
+            if pt_in_rect(self.layout.st_park_15m_btn_rect, pt) {
+                return HitTarget::SettingsAutoPark15mButton;
+            }
             if pt_in_rect(self.layout.st_priv_chk_history_rect, pt) {
                 return HitTarget::SettingsPrivacyToggleHistoryButton;
             }
@@ -12137,6 +12494,7 @@ impl BrowserApp {
             if let Some(slot) = hit_target_anim_slot(target) {
                 self.trigger_control_hover(slot, true);
             }
+            self.update_tab_hover_for_target(target);
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), None, false);
             }
@@ -12145,6 +12503,7 @@ impl BrowserApp {
 
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
+        self.hide_tab_hover_card();
         if self.hover_target != HitTarget::None {
             let prev = self.hover_target;
             self.hover_target = HitTarget::None;
@@ -12158,6 +12517,7 @@ impl BrowserApp {
     }
 
     fn on_lbutton_down(&mut self, pt: POINT) {
+        self.hide_tab_hover_card();
         let target = self.hit_test(pt);
         self.pressed_target = target;
         if let Some(slot) = hit_target_anim_slot(target) {
@@ -12253,7 +12613,7 @@ impl BrowserApp {
             return;
         }
         let tab_id = match hit {
-            HitTarget::Tab(id) | HitTarget::TabClose(id) => id,
+            HitTarget::Tab(id) | HitTarget::TabClose(id) | HitTarget::TabAudio(id) => id,
             _ => return,
         };
         let copyable_url = self
@@ -12326,6 +12686,18 @@ impl BrowserApp {
                 11,
                 PCWSTR(awake_label.as_ptr()),
             );
+            let is_tab_muted = self.tabs.get_tab(tab_id).is_some_and(|t| t.is_muted);
+            let mute_label = pwstr_from_str(if is_tab_muted {
+                "Unmute tab"
+            } else {
+                "Mute tab"
+            });
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                awake_flags,
+                12,
+                PCWSTR(mute_label.as_ptr()),
+            );
             let has_others = self
                 .tabs
                 .tabs()
@@ -12343,6 +12715,36 @@ impl BrowserApp {
                 close_other_flags,
                 4,
                 PCWSTR(close_others_label.as_ptr()),
+            );
+            let has_right = self
+                .tabs
+                .index_of_id(tab_id)
+                .is_some_and(|idx| self.tabs.tabs().iter().skip(idx + 1).any(|t| !t.is_pinned));
+            let close_right_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if has_right {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let close_right_label = pwstr_from_str("Close tabs to the right");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                close_right_flags,
+                13,
+                PCWSTR(close_right_label.as_ptr()),
+            );
+            let open_priv_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if copyable_url.is_some() {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let open_priv_label = pwstr_from_str("Open in new private window");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                open_priv_flags,
+                14,
+                PCWSTR(open_priv_label.as_ptr()),
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
                 hmenu,
@@ -12564,6 +12966,31 @@ impl BrowserApp {
                 11 => {
                     self.toggle_keep_tab_awake(tab_id);
                 }
+                12 => {
+                    self.toggle_tab_mute(tab_id);
+                }
+                13 => {
+                    if self.downloads.active_count() > 0 && self.tabs.active_tab_id() != tab_id {
+                        self.open_downloads_panel();
+                    } else {
+                        let closed = self.tabs.close_tabs_to_right(tab_id);
+                        if closed > 0 {
+                            self.sync_controls_with_active_tab(true);
+                            self.recompute_layout();
+                            self.schedule_session_save();
+                            let _ = InvalidateRect(Some(self.hwnd), None, false);
+                        }
+                    }
+                }
+                14 => {
+                    if let Some(ref url) = copyable_url
+                        && let Ok(exe) = std::env::current_exe()
+                    {
+                        let _ = std::process::Command::new(exe)
+                            .args(["--private", "--open-url", url])
+                            .spawn();
+                    }
+                }
                 other => {
                     let id_usize = other as usize;
                     if let Some(&(_, target_gid)) =
@@ -12717,6 +13144,20 @@ impl BrowserApp {
             return;
         }
         self.open_workspace_menu();
+    }
+
+    pub fn toggle_tab_mute(&mut self, tab_id: TabId) {
+        let Some(next_muted) = self.tabs.get_tab_mut(tab_id).map(|t| {
+            t.is_muted = !t.is_muted;
+            t.is_muted
+        }) else {
+            return;
+        };
+        let _ = self.webview_host.set_tab_muted(tab_id, next_muted);
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.layout.tab_strip_rect), false);
+        }
     }
 
     pub fn toggle_keep_tab_awake(&mut self, tab_id: TabId) {
@@ -12901,6 +13342,7 @@ impl BrowserApp {
                     self.switch_to_tab_id(tab_id);
                 }
                 HitTarget::TabClose(tab_id) => self.close_tab_by_id(tab_id),
+                HitTarget::TabAudio(tab_id) => self.toggle_tab_mute(tab_id),
                 HitTarget::TabOverflowPrevButton => {
                     self.scroll_tab_strip_by(-1);
                 }
@@ -12914,6 +13356,9 @@ impl BrowserApp {
                 HitTarget::ReloadButton => self.reload_active_tab(),
                 HitTarget::AddressSiteInfoButton => {
                     self.toggle_site_info_popup();
+                }
+                HitTarget::ZoomBadgeButton => {
+                    self.adjust_active_site_zoom(0.0, true);
                 }
                 HitTarget::AddressPill => unsafe {
                     let _ = SetFocus(Some(self.address_edit));
@@ -12984,11 +13429,7 @@ impl BrowserApp {
                     self.open_bookmark_editor_for_active_page();
                 }
                 HitTarget::BookmarksPanelImportHtmlButton => {
-                    if let Some(p) = pick_html_file_dialog(self.hwnd, false)
-                        && let Err(err) = self.import_bookmarks_html_from_path(&p)
-                    {
-                        self.bookmark_status_message = Some((err, true));
-                    }
+                    self.show_bookmarks_import_menu();
                 }
                 HitTarget::BookmarksPanelExportHtmlButton => {
                     if let Some(p) = pick_html_file_dialog(self.hwnd, true)
@@ -13146,6 +13587,18 @@ impl BrowserApp {
                     self.settings_focused_item = 5;
                     self.set_animations_preference(AnimationMode::Off);
                 }
+                HitTarget::SettingsAutoParkImmButton => {
+                    self.settings_focused_item = 1;
+                    self.set_auto_park_delay(AutoParkDelay::Immediate);
+                }
+                HitTarget::SettingsAutoPark5mButton => {
+                    self.settings_focused_item = 1;
+                    self.set_auto_park_delay(AutoParkDelay::FiveMinutes);
+                }
+                HitTarget::SettingsAutoPark15mButton => {
+                    self.settings_focused_item = 1;
+                    self.set_auto_park_delay(AutoParkDelay::FifteenMinutes);
+                }
                 HitTarget::SettingsPrivacyToggleHistoryButton => {
                     self.clear_sel_history = !self.clear_sel_history;
                     self.clear_confirm_armed = false;
@@ -13230,9 +13683,11 @@ impl BrowserApp {
         let interactive = match self.hover_target {
             HitTarget::Tab(_)
             | HitTarget::TabClose(_)
+            | HitTarget::TabAudio(_)
             | HitTarget::NewTabButton
             | HitTarget::NewPrivateTabButton
             | HitTarget::ReloadButton
+            | HitTarget::ZoomBadgeButton
             | HitTarget::RestoreSessionButton
             | HitTarget::DismissSessionButton
             | HitTarget::OpenParkedTabButton
@@ -13285,6 +13740,9 @@ impl BrowserApp {
             | HitTarget::SettingsAnimSystemButton
             | HitTarget::SettingsAnimOnButton
             | HitTarget::SettingsAnimOffButton
+            | HitTarget::SettingsAutoParkImmButton
+            | HitTarget::SettingsAutoPark5mButton
+            | HitTarget::SettingsAutoPark15mButton
             | HitTarget::SettingsPrivacyToggleHistoryButton
             | HitTarget::SettingsPrivacyToggleCookiesButton
             | HitTarget::SettingsPrivacyToggleCacheButton
@@ -13965,6 +14423,17 @@ impl BrowserApp {
                     let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH_SUGGEST_DEBOUNCE);
                 }
                 self.dispatch_live_search_suggestions();
+            }
+            TIMER_AUTO_PARK => {
+                self.park_expired_auto_park_tabs(false);
+            }
+            TIMER_TAB_HOVER_CARD => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_TAB_HOVER_CARD);
+                }
+                if let Some(tid) = self.tab_hover_candidate_id {
+                    self.show_tab_hover_card(tid);
+                }
             }
             TIMER_DNS_ENV_RETRY => {
                 unsafe {
@@ -18829,7 +19298,7 @@ impl BrowserApp {
             let is_kb_focused = self.tab_strip_focused_id == Some(vis.tab_id);
             let is_hovered = matches!(
                 self.hover_target,
-                HitTarget::Tab(id) | HitTarget::TabClose(id) if id == vis.tab_id
+                HitTarget::Tab(id) | HitTarget::TabClose(id) | HitTarget::TabAudio(id) if id == vis.tab_id
             );
             let is_pressed = matches!(
                 self.pressed_target,
@@ -18948,11 +19417,16 @@ impl BrowserApp {
                 text_left += dot_size + self.layout.scale(6);
             }
 
-            // Tab title text with clean ellipsis truncation before close target
+            // Tab title text with clean ellipsis truncation before audio/close target
+            let right_limit = if vis.audio_rect.right > vis.audio_rect.left {
+                vis.audio_rect.left - self.layout.scale(4)
+            } else {
+                c_rect.left - self.layout.scale(4)
+            };
             let mut title_rc = RECT {
                 left: text_left,
                 top: t_rect.top + self.layout.scale(2),
-                right: (c_rect.left - self.layout.scale(4)).max(text_left + 12),
+                right: right_limit.max(text_left + 12),
                 bottom: t_rect.bottom,
             };
             let font = if is_active {
@@ -18979,6 +19453,41 @@ impl BrowserApp {
                 text_col,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
             );
+
+            // Tab audio / mute indicator button
+            if vis.audio_rect.right > vis.audio_rect.left {
+                let audio_hovered = self.hover_target == HitTarget::TabAudio(vis.tab_id);
+                let audio_pressed = self.pressed_target == HitTarget::TabAudio(vis.tab_id);
+                if audio_hovered || audio_pressed {
+                    draw_round_box(
+                        hdc,
+                        vis.audio_rect,
+                        self.layout.scale(5),
+                        if audio_pressed {
+                            pal.bg_btn_pressed
+                        } else {
+                            pal.bg_btn_hover
+                        },
+                        pal.border_subtle,
+                    );
+                }
+                let spk_col = if tab.is_muted {
+                    if audio_hovered {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    }
+                } else {
+                    pal.accent
+                };
+                draw_icon_speaker(
+                    hdc,
+                    vis.audio_rect,
+                    spk_col,
+                    tab.is_muted,
+                    self.layout.scale(1).max(1),
+                );
+            }
 
             // Tab close button (vector-drawn ×)
             let close_hovered = self.hover_target == HitTarget::TabClose(vis.tab_id);
@@ -19413,6 +19922,40 @@ impl BrowserApp {
                     );
                 }
             }
+        }
+
+        // Zoom percentage pill (`110%`) when active tab zoom != 100%
+        if self.layout.zoom_badge_rect.right > self.layout.zoom_badge_rect.left {
+            let z_pct = self.active_site_zoom_pct();
+            let zb_rc = self.layout.zoom_badge_rect;
+            let zb_hov = self.hover_target == HitTarget::ZoomBadgeButton;
+            let zb_prs = self.pressed_target == HitTarget::ZoomBadgeButton;
+            draw_round_box(
+                hdc,
+                zb_rc,
+                self.layout.scale(6),
+                if zb_prs {
+                    pal.bg_btn_pressed
+                } else if zb_hov {
+                    pal.bg_btn_hover
+                } else {
+                    pal.accent_subtle
+                },
+                if zb_hov {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+            let mut z_text_rc = zb_rc;
+            draw_text_line(
+                hdc,
+                &format!("{z_pct}%"),
+                &mut z_text_rc,
+                self.fonts.small_font,
+                if zb_hov { pal.text_primary } else { pal.accent },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
         // Star button (`★` / `☆`) inside the right edge of the address bar pill
@@ -22018,6 +22561,118 @@ impl BrowserApp {
                 r_focused,
                 pal,
             );
+
+            // Background tab parking delay row (Immediate | 5 min | 15 min)
+            let p_rc = self.layout.st_row_auto_park_rect;
+            let p_hov = matches!(
+                self.hover_target,
+                HitTarget::SettingsAutoParkImmButton
+                    | HitTarget::SettingsAutoPark5mButton
+                    | HitTarget::SettingsAutoPark15mButton
+            );
+            draw_row_chrome(p_rc, false, p_hov);
+            let p_text_right = if narrow {
+                p_rc.right - self.layout.scale(10)
+            } else {
+                (self.layout.st_park_imm_btn_rect.left - self.layout.scale(12)).max(p_rc.left + 100)
+            };
+            let mut p_lbl_rc = RECT {
+                left: p_rc.left + self.layout.scale(12),
+                top: p_rc.top + self.layout.scale(10),
+                right: p_text_right,
+                bottom: p_rc.top + self.layout.scale(32),
+            };
+            draw_text_line(
+                hdc,
+                "Background tab parking",
+                &mut p_lbl_rc,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut p_desc_rc = RECT {
+                left: p_rc.left + self.layout.scale(12),
+                top: p_rc.top + self.layout.scale(32),
+                right: p_text_right,
+                bottom: p_rc.top + self.layout.scale(54),
+            };
+            draw_text_line(
+                hdc,
+                "How long inactive tabs stay in memory before parking.",
+                &mut p_desc_rc,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let park_shell = RECT {
+                left: self.layout.st_park_imm_btn_rect.left - self.layout.scale(3),
+                top: self.layout.st_park_imm_btn_rect.top - self.layout.scale(3),
+                right: self.layout.st_park_15m_btn_rect.right + self.layout.scale(3),
+                bottom: self.layout.st_park_15m_btn_rect.bottom + self.layout.scale(3),
+            };
+            draw_round_box(
+                hdc,
+                park_shell,
+                self.layout.scale(10),
+                pal.bg_input,
+                pal.border_subtle,
+            );
+            for (delay, btn_rc, hit_variant) in [
+                (
+                    AutoParkDelay::Immediate,
+                    self.layout.st_park_imm_btn_rect,
+                    HitTarget::SettingsAutoParkImmButton,
+                ),
+                (
+                    AutoParkDelay::FiveMinutes,
+                    self.layout.st_park_5m_btn_rect,
+                    HitTarget::SettingsAutoPark5mButton,
+                ),
+                (
+                    AutoParkDelay::FifteenMinutes,
+                    self.layout.st_park_15m_btn_rect,
+                    HitTarget::SettingsAutoPark15mButton,
+                ),
+            ] {
+                let selected = eff.auto_park_delay == delay;
+                let hovered = self.hover_target == hit_variant;
+                if selected || hovered {
+                    draw_round_box(
+                        hdc,
+                        btn_rc,
+                        self.layout.scale(7),
+                        if selected {
+                            pal.accent_subtle
+                        } else {
+                            pal.bg_btn_hover
+                        },
+                        if selected {
+                            pal.accent
+                        } else {
+                            pal.bg_btn_hover
+                        },
+                    );
+                }
+                let mut tr = btn_rc;
+                draw_text_line(
+                    hdc,
+                    delay.display_name(),
+                    &mut tr,
+                    if selected {
+                        self.fonts.ui_bold_font
+                    } else {
+                        self.fonts.small_font
+                    },
+                    if selected {
+                        pal.accent
+                    } else if hovered {
+                        pal.text_primary
+                    } else {
+                        pal.text_secondary
+                    },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
         }
 
         if show_engine {
@@ -24573,6 +25228,17 @@ impl BrowserApp {
         live.set_zoom_factor(zoom);
     }
 
+    fn active_site_zoom_pct(&self) -> u32 {
+        let Some(url) = self.tabs.active_tab().target_url() else {
+            return 100;
+        };
+        let Some(origin) = Self::url_origin_key(url) else {
+            return 100;
+        };
+        let z = self.site_zooms.get(&origin).copied().unwrap_or(1.0);
+        (z * 100.0).round().clamp(25.0, 400.0) as u32
+    }
+
     pub fn adjust_active_site_zoom(&mut self, delta: f64, reset: bool) {
         let Some(url) = self.tabs.active_tab().target_url().map(str::to_string) else {
             return;
@@ -24597,6 +25263,10 @@ impl BrowserApp {
         }
         if !self.is_private {
             Self::save_site_zooms(&self._profile_guard.user_data_folder, &self.site_zooms);
+        }
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.layout.nav_bar_rect), false);
         }
         self.telemetry.log_event(
             "site_zoom_updated",
@@ -26429,6 +27099,55 @@ fn draw_icon_close(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
         let _ = MoveToEx(hdc, cx_i + r_i, cy_i - r_i, None);
         let _ = LineTo(hdc, cx_i - r_i, cy_i + r_i);
         SelectObject(hdc, old_p);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
+fn draw_icon_speaker(hdc: HDC, rc: RECT, color: COLORREF, muted: bool, stroke_w: i32) {
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    let cx = rc.left + w / 2;
+    let cy = rc.top + h / 2;
+    let s = w.min(h);
+    let pen = unsafe { CreatePen(PS_SOLID, stroke_w.max(1), color) };
+    let brush = unsafe { CreateSolidBrush(color) };
+    unsafe {
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+        let x0 = cx - s * 28 / 100;
+        let x1 = cx - s * 10 / 100;
+        let x2 = cx + s * 6 / 100;
+        let y_box_t = cy - s * 12 / 100;
+        let y_box_b = cy + s * 12 / 100;
+        let y_cone_t = cy - s * 24 / 100;
+        let y_cone_b = cy + s * 24 / 100;
+        let pts = [
+            windows::Win32::Foundation::POINT { x: x0, y: y_box_t },
+            windows::Win32::Foundation::POINT { x: x1, y: y_box_t },
+            windows::Win32::Foundation::POINT { x: x2, y: y_cone_t },
+            windows::Win32::Foundation::POINT { x: x2, y: y_cone_b },
+            windows::Win32::Foundation::POINT { x: x1, y: y_box_b },
+            windows::Win32::Foundation::POINT { x: x0, y: y_box_b },
+        ];
+        let _ = windows::Win32::Graphics::Gdi::Polygon(hdc, &pts);
+        if muted {
+            // Draw diagonal mute slash
+            let _ = MoveToEx(hdc, cx + s * 12 / 100, cy - s * 18 / 100, None);
+            let _ = LineTo(hdc, cx + s * 32 / 100, cy + s * 18 / 100);
+            let _ = MoveToEx(hdc, cx + s * 32 / 100, cy - s * 18 / 100, None);
+            let _ = LineTo(hdc, cx + s * 12 / 100, cy + s * 18 / 100);
+        } else {
+            // Draw two small sound arcs
+            let _ = MoveToEx(hdc, cx + s * 16 / 100, cy - s * 14 / 100, None);
+            let _ = LineTo(hdc, cx + s * 22 / 100, cy);
+            let _ = LineTo(hdc, cx + s * 16 / 100, cy + s * 14 / 100);
+            let _ = MoveToEx(hdc, cx + s * 26 / 100, cy - s * 24 / 100, None);
+            let _ = LineTo(hdc, cx + s * 34 / 100, cy);
+            let _ = LineTo(hdc, cx + s * 26 / 100, cy + s * 24 / 100);
+        }
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(brush.0));
         let _ = DeleteObject(HGDIOBJ(pen.0));
     }
 }
@@ -28506,6 +29225,7 @@ extern "system" fn library_panel_wnd_proc(
 }
 
 const WORKSPACE_MENU_POPUP_CLASS: PCWSTR = w!("KitbwWorkspaceMenuPopup");
+const TAB_HOVER_POPUP_CLASS: PCWSTR = w!("KitbwTabHoverPopup");
 const WORKSPACE_MENU_W: i32 = 256;
 const WORKSPACE_MENU_ROW_H: i32 = 34;
 const WORKSPACE_MENU_PAD_V: i32 = 8;
@@ -28820,6 +29540,328 @@ impl BrowserApp {
                 );
             }
         }
+    }
+
+    fn update_tab_hover_for_target(&mut self, target: HitTarget) {
+        let hovered_tab = match target {
+            HitTarget::Tab(id) | HitTarget::TabClose(id) | HitTarget::TabAudio(id) => Some(id),
+            _ => None,
+        };
+        let Some(tid) = hovered_tab else {
+            self.hide_tab_hover_card();
+            return;
+        };
+        if self.browser_menu_open
+            || self.workspace_menu_open
+            || self.tab_search_open
+            || self.site_info_open
+            || self.dns_popup_open
+        {
+            self.hide_tab_hover_card();
+            return;
+        }
+        self.tab_hover_candidate_id = Some(tid);
+        if self.tab_hover_shown_id.is_some() {
+            if self.tab_hover_shown_id != Some(tid) {
+                self.show_tab_hover_card(tid);
+            }
+        } else if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_TAB_HOVER_CARD, 360, None);
+            }
+        }
+    }
+
+    fn hide_tab_hover_card(&mut self) {
+        self.tab_hover_candidate_id = None;
+        self.tab_hover_shown_id = None;
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_TAB_HOVER_CARD);
+            }
+        }
+        if !self.tab_hover_hwnd.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.tab_hover_hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    fn show_tab_hover_card(&mut self, tab_id: TabId) {
+        let Some(vis) = self
+            .layout
+            .tab_rects
+            .iter()
+            .find(|v| v.tab_id == tab_id)
+            .copied()
+        else {
+            self.hide_tab_hover_card();
+            return;
+        };
+        if self.tabs.get_tab(tab_id).is_none() {
+            self.hide_tab_hover_card();
+            return;
+        }
+        let card_w = self.layout.scale(250);
+        let card_h = self.layout.scale(76);
+        let mut pt = POINT {
+            x: vis.tab_rect.left,
+            y: vis.tab_rect.bottom + self.layout.scale(4),
+        };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        let mon = unsafe {
+            windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                self.hwnd,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            )
+        };
+        let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+            cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+            let wa = mi.rcWork;
+            if pt.x + card_w > wa.right - 8 {
+                pt.x = (wa.right - 8 - card_w).max(wa.left + 8);
+            }
+            if pt.x < wa.left + 8 {
+                pt.x = wa.left + 8;
+            }
+            if pt.y + card_h > wa.bottom - 8 {
+                pt.y = (wa.bottom - 8 - card_h).max(wa.top + 8);
+            }
+        }
+
+        if !self.tab_hover_class_registered {
+            let hinst = unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
+                    .unwrap_or_default()
+            };
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: windows::Win32::UI::WindowsAndMessaging::CS_HREDRAW
+                    | windows::Win32::UI::WindowsAndMessaging::CS_VREDRAW,
+                lpfnWndProc: Some(tab_hover_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+                lpszClassName: TAB_HOVER_POPUP_CLASS,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = RegisterClassExW(&wc);
+            }
+            self.tab_hover_class_registered = true;
+        }
+
+        if self.tab_hover_hwnd.is_invalid() {
+            let hinst = unsafe {
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null())
+                    .unwrap_or_default()
+            };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST,
+                    TAB_HOVER_POPUP_CLASS,
+                    w!(""),
+                    WS_POPUP,
+                    pt.x,
+                    pt.y,
+                    card_w,
+                    card_h,
+                    Some(self.hwnd),
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+            }
+            .unwrap_or_default();
+            if hwnd.is_invalid() {
+                return;
+            }
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *mut BrowserApp as isize);
+            }
+            self.tab_hover_hwnd = hwnd;
+        }
+
+        self.tab_hover_shown_id = Some(tab_id);
+        let r_corner = self.layout.scale(10) * 2;
+        unsafe {
+            let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(
+                0,
+                0,
+                card_w + 1,
+                card_h + 1,
+                r_corner,
+                r_corner,
+            );
+            let _ =
+                windows::Win32::Graphics::Gdi::SetWindowRgn(self.tab_hover_hwnd, Some(rgn), true);
+            let _ = SetWindowPos(
+                self.tab_hover_hwnd,
+                Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+                pt.x,
+                pt.y,
+                card_w,
+                card_h,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+            );
+            let _ = InvalidateRect(Some(self.tab_hover_hwnd), None, false);
+        }
+    }
+
+    fn paint_tab_hover_popup(&self, hdc: HDC, rc: RECT) {
+        let pal = self.palette();
+        fill_solid_rect(hdc, rc, pal.bg_nav_bar);
+        draw_round_box(
+            hdc,
+            rc,
+            self.layout.scale(10),
+            pal.bg_nav_bar,
+            pal.border_subtle,
+        );
+        let Some(tid) = self.tab_hover_shown_id else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_tab(tid) else {
+            return;
+        };
+        let pad_x = self.layout.scale(12);
+        let pad_y = self.layout.scale(10);
+        let title_str = if self.is_private && tab.target_url().is_none() && tab.title == "New Tab" {
+            "Private Tab"
+        } else {
+            tab.title.as_str()
+        };
+        let mut title_rc = RECT {
+            left: rc.left + pad_x,
+            top: rc.top + pad_y,
+            right: rc.right - pad_x,
+            bottom: rc.top + pad_y + self.layout.scale(20),
+        };
+        draw_text_line(
+            hdc,
+            title_str,
+            &mut title_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let url_label =
+            tab.target_url()
+                .unwrap_or(if tab.visual_state == TabVisualState::Settings {
+                    "kitbw://settings"
+                } else if self.is_private {
+                    "Private window"
+                } else {
+                    "New Tab"
+                });
+        let mut url_rc = RECT {
+            left: rc.left + pad_x,
+            top: title_rc.bottom + self.layout.scale(2),
+            right: rc.right - pad_x,
+            bottom: title_rc.bottom + self.layout.scale(18),
+        };
+        draw_text_line(
+            hdc,
+            url_label,
+            &mut url_rc,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let mut tags: Vec<&str> = Vec::new();
+        if tab.id == self.tabs.active_tab_id() {
+            tags.push("Active");
+        } else if tab.keep_awake {
+            tags.push("Keep Awake");
+        } else if tab.is_parked {
+            tags.push("Parked");
+        } else {
+            tags.push("In Memory");
+        }
+        if tab.is_muted {
+            tags.push("Muted");
+        } else if tab.is_playing_audio {
+            tags.push("Playing Audio");
+        }
+        if tab.is_pinned {
+            tags.push("Pinned");
+        }
+        let status_line = tags.join(" · ");
+        let mut st_rc = RECT {
+            left: rc.left + pad_x,
+            top: url_rc.bottom + self.layout.scale(3),
+            right: rc.right - pad_x,
+            bottom: rc.bottom - pad_y + self.layout.scale(2),
+        };
+        draw_text_line(
+            hdc,
+            &status_line,
+            &mut st_rc,
+            self.fonts.small_font,
+            pal.accent,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+}
+
+unsafe extern "system" fn tab_hover_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut BrowserApp;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let app = unsafe { &*ptr };
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_invalid() {
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
+                }
+                let w = (rc.right - rc.left).max(1);
+                let h = (rc.bottom - rc.top).max(1);
+                unsafe {
+                    let mem_dc = CreateCompatibleDC(Some(hdc));
+                    let bmp = CreateCompatibleBitmap(hdc, w, h);
+                    let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+                    SetBkMode(mem_dc, TRANSPARENT);
+                    app.paint_tab_hover_popup(mem_dc, rc);
+                    let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                        hdc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        Some(mem_dc),
+                        0,
+                        0,
+                        windows::Win32::Graphics::Gdi::SRCCOPY,
+                    );
+                    SelectObject(mem_dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    let _ = DeleteDC(mem_dc);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 

@@ -1177,4 +1177,324 @@ impl BookmarkStore {
         }
         Ok(summary)
     }
+
+    pub fn import_bookmarks_chromium_json(
+        &mut self,
+        profile_dir: &Path,
+        json: &str,
+    ) -> Result<BookmarkImportSummary, String> {
+        self.ensure_loaded(profile_dir);
+        let root = parse_simple_json(json)
+            .ok_or_else(|| "Invalid Chromium Bookmarks JSON file.".to_string())?;
+        let Some(roots_obj) = json_obj_get(&root, "roots") else {
+            return Err("Chromium Bookmarks JSON is missing 'roots'.".to_string());
+        };
+
+        let mut summary = BookmarkImportSummary::default();
+        let previous = self.entries.clone();
+        let mut seen_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for (root_key, root_label) in [
+            ("bookmark_bar", ""),
+            ("other", "Other Bookmarks"),
+            ("synced", "Mobile Bookmarks"),
+        ] {
+            if let Some(branch) = json_obj_get(roots_obj, root_key) {
+                let mut stack = Vec::new();
+                if !root_label.is_empty() {
+                    stack.push(root_label.to_string());
+                }
+                self.collect_chromium_node(branch, &mut stack, &mut seen_folders, &mut summary);
+            }
+        }
+
+        if summary.imported_count > 0
+            && let Err(err) = save_bookmarks_atomic(profile_dir, &self.entries)
+        {
+            self.entries = previous;
+            return Err(err);
+        }
+        Ok(summary)
+    }
+
+    fn collect_chromium_node(
+        &mut self,
+        node: &SimpleJson,
+        folder_stack: &mut Vec<String>,
+        seen_folders: &mut std::collections::HashSet<String>,
+        summary: &mut BookmarkImportSummary,
+    ) {
+        let node_type = json_obj_str(node, "type").unwrap_or("");
+        if node_type == "url" {
+            let raw_url = json_obj_str(node, "url").unwrap_or("");
+            let raw_title = json_obj_str(node, "name").unwrap_or("");
+            match normalize_bookmark_url(raw_url) {
+                Ok(clean_url) => {
+                    if self
+                        .entries
+                        .iter()
+                        .any(|e| bookmark_urls_match(&e.url, &clean_url))
+                    {
+                        summary.duplicate_skipped += 1;
+                    } else if self.entries.len() < MAX_BOOKMARKS_COUNT {
+                        let clean_title = sanitize_bookmark_title(raw_title, &clean_url);
+                        let folder = folder_stack
+                            .iter()
+                            .filter(|f| !f.is_empty())
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        if !folder.is_empty() && seen_folders.insert(folder.clone()) {
+                            summary.folder_count += 1;
+                        }
+                        self.entries.push(BookmarkEntry {
+                            url: clean_url,
+                            title: clean_title,
+                            folder,
+                        });
+                        summary.imported_count += 1;
+                    } else {
+                        summary.invalid_skipped += 1;
+                    }
+                }
+                Err(_) => {
+                    summary.invalid_skipped += 1;
+                }
+            }
+            return;
+        }
+
+        if let Some(SimpleJson::Arr(children)) = json_obj_get(node, "children") {
+            let pushed = if node_type == "folder" {
+                let raw_name = json_obj_str(node, "name").unwrap_or("");
+                let clean = sanitize_bookmark_folder(raw_name);
+                // Avoid duplicating the top-level "Bookmarks bar" folder name
+                if !clean.is_empty()
+                    && !clean.eq_ignore_ascii_case("Bookmarks bar")
+                    && !clean.eq_ignore_ascii_case("Favorites bar")
+                    && !clean.eq_ignore_ascii_case("Other bookmarks")
+                    && !clean.eq_ignore_ascii_case("Other favorites")
+                {
+                    folder_stack.push(clean);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            for child in children {
+                self.collect_chromium_node(child, folder_stack, seen_folders, summary);
+            }
+            if pushed {
+                folder_stack.pop();
+            }
+        }
+    }
+}
+
+pub fn detect_chromium_bookmark_paths() -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(local_app_data) = std::env::var("LOCALAPPDATA") else {
+        return (None, None);
+    };
+    let base = PathBuf::from(local_app_data);
+    let chrome = base.join("Google\\Chrome\\User Data\\Default\\Bookmarks");
+    let edge = base.join("Microsoft\\Edge\\User Data\\Default\\Bookmarks");
+    (
+        chrome.is_file().then_some(chrome),
+        edge.is_file().then_some(edge),
+    )
+}
+
+enum SimpleJson {
+    Obj(Vec<(String, SimpleJson)>),
+    Arr(Vec<SimpleJson>),
+    Str(String),
+    Other,
+}
+
+fn json_obj_get<'a>(val: &'a SimpleJson, key: &str) -> Option<&'a SimpleJson> {
+    let SimpleJson::Obj(pairs) = val else {
+        return None;
+    };
+    pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn json_obj_str<'a>(val: &'a SimpleJson, key: &str) -> Option<&'a str> {
+    match json_obj_get(val, key) {
+        Some(SimpleJson::Str(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn parse_simple_json(input: &str) -> Option<SimpleJson> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    parse_json_val(bytes, &mut pos, 0)
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && b[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_json_str(b: &[u8], pos: &mut usize) -> Option<String> {
+    if b.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    *pos += 1;
+    let mut out = String::new();
+    while *pos < b.len() {
+        let ch = b[*pos];
+        if ch == b'"' {
+            *pos += 1;
+            return Some(out);
+        }
+        if ch == b'\\' {
+            *pos += 1;
+            let esc = *b.get(*pos)?;
+            *pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    if *pos + 4 <= b.len() {
+                        let hex = std::str::from_utf8(&b[*pos..*pos + 4]).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(c) = char::from_u32(code) {
+                            out.push(c);
+                        }
+                        *pos += 4;
+                    }
+                }
+                _ => out.push(esc as char),
+            }
+        } else {
+            let start = *pos;
+            while *pos < b.len() && b[*pos] != b'"' && b[*pos] != b'\\' {
+                *pos += 1;
+            }
+            out.push_str(&String::from_utf8_lossy(&b[start..*pos]));
+        }
+    }
+    None
+}
+
+fn parse_json_val(b: &[u8], pos: &mut usize, depth: usize) -> Option<SimpleJson> {
+    if depth > 32 {
+        return None;
+    }
+    skip_ws(b, pos);
+    let ch = *b.get(*pos)?;
+    match ch {
+        b'"' => Some(SimpleJson::Str(parse_json_str(b, pos)?)),
+        b'{' => {
+            *pos += 1;
+            let mut pairs = Vec::new();
+            skip_ws(b, pos);
+            if b.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Some(SimpleJson::Obj(pairs));
+            }
+            loop {
+                skip_ws(b, pos);
+                let key = parse_json_str(b, pos)?;
+                skip_ws(b, pos);
+                if b.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                let val = parse_json_val(b, pos, depth + 1)?;
+                pairs.push((key, val));
+                skip_ws(b, pos);
+                match b.get(*pos) {
+                    Some(&b',') => *pos += 1,
+                    Some(&b'}') => {
+                        *pos += 1;
+                        return Some(SimpleJson::Obj(pairs));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            let mut items = Vec::new();
+            skip_ws(b, pos);
+            if b.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Some(SimpleJson::Arr(items));
+            }
+            loop {
+                let val = parse_json_val(b, pos, depth + 1)?;
+                items.push(val);
+                skip_ws(b, pos);
+                match b.get(*pos) {
+                    Some(&b',') => *pos += 1,
+                    Some(&b']') => {
+                        *pos += 1;
+                        return Some(SimpleJson::Arr(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        _ => {
+            while *pos < b.len()
+                && !matches!(b[*pos], b',' | b'}' | b']')
+                && !b[*pos].is_ascii_whitespace()
+            {
+                *pos += 1;
+            }
+            Some(SimpleJson::Other)
+        }
+    }
+}
+
+#[cfg(test)]
+mod chromium_import_tests {
+    use super::*;
+
+    #[test]
+    fn imports_chromium_bookmarks_json_with_folders_and_dedup() {
+        let dir = std::env::temp_dir().join(format!("kitbw_bm_json_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut store = BookmarkStore::new_unloaded();
+        let json = r#"{
+            "roots": {
+                "bookmark_bar": {
+                    "type": "folder",
+                    "name": "Bookmarks bar",
+                    "children": [
+                        { "type": "url", "name": "Rust", "url": "https://www.rust-lang.org/" },
+                        {
+                            "type": "folder",
+                            "name": "Dev",
+                            "children": [
+                                { "type": "url", "name": "GitHub", "url": "https://github.com/" },
+                                { "type": "url", "name": "Duplicate", "url": "https://github.com" },
+                                { "type": "url", "name": "Bad", "url": "javascript:alert(1)" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let summary = store.import_bookmarks_chromium_json(&dir, json).unwrap();
+        assert_eq!(summary.imported_count, 2);
+        assert_eq!(summary.duplicate_skipped, 1);
+        assert_eq!(summary.invalid_skipped, 1);
+        assert_eq!(summary.folder_count, 1);
+        assert_eq!(store.entries()[0].title, "Rust");
+        assert_eq!(store.entries()[1].folder, "Dev");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

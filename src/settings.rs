@@ -194,6 +194,48 @@ impl AnimationMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoParkDelay {
+    Immediate,
+    FiveMinutes,
+    FifteenMinutes,
+}
+
+impl AutoParkDelay {
+    pub fn as_tag(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::FiveMinutes => "5m",
+            Self::FifteenMinutes => "15m",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.trim() {
+            "immediate" => Some(Self::Immediate),
+            "5m" => Some(Self::FiveMinutes),
+            "15m" => Some(Self::FifteenMinutes),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Immediate => "Immediate",
+            Self::FiveMinutes => "5 min",
+            Self::FifteenMinutes => "15 min",
+        }
+    }
+
+    pub fn delay_secs(self) -> Option<u64> {
+        match self {
+            Self::Immediate => None,
+            Self::FiveMinutes => Some(300),
+            Self::FifteenMinutes => Some(900),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserSettings {
     /// Built-in search engine for both address bar and new-tab search box (Default: `Bing`).
@@ -219,6 +261,8 @@ pub struct BrowserSettings {
     pub custom_engines: Vec<CustomSearchEngine>,
     /// Browser-only Secure DNS mode (Default: `System`).
     pub dns_mode: DnsMode,
+    /// Delay before background tabs are parked (Default: `Immediate`).
+    pub auto_park_delay: AutoParkDelay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +355,7 @@ impl Default for BrowserSettings {
             auto_update_enabled: true,
             custom_engines: Vec::new(),
             dns_mode: DnsMode::System,
+            auto_park_delay: AutoParkDelay::Immediate,
         }
     }
 }
@@ -361,6 +406,10 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
     body.push_str(&format!(
         "PREF\tanimations\t{}\n",
         settings.animations.as_tag()
+    ));
+    body.push_str(&format!(
+        "PREF\tauto_park_delay\t{}\n",
+        settings.auto_park_delay.as_tag()
     ));
     body.push_str(&format!(
         "PREF\tshow_bookmarks_bar\t{}\n",
@@ -692,6 +741,15 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                 parsed.animations = mode;
                 saw_any_pref = true;
             }
+            "auto_park_delay" => {
+                let Some(delay) = AutoParkDelay::from_tag(val) else {
+                    return SettingsLoadOutcome::InvalidOrIncompatible {
+                        reason: format!("unsupported_auto_park_delay '{val}'"),
+                    };
+                };
+                parsed.auto_park_delay = delay;
+                saw_any_pref = true;
+            }
             "show_bookmarks_bar" => {
                 let Some(flag) = parse_bool_flag(val) else {
                     return SettingsLoadOutcome::InvalidOrIncompatible {
@@ -870,6 +928,7 @@ mod tests {
         assert!(!store.effective().ask_where_to_save_each_download);
         assert_eq!(store.effective().theme, BrowserTheme::Graphite);
         assert_eq!(store.effective().animations, AnimationMode::System);
+        assert_eq!(store.effective().auto_park_delay, AutoParkDelay::Immediate);
 
         // Update all preferences and persist atomically
         let custom = BrowserSettings {
@@ -884,6 +943,7 @@ mod tests {
             auto_update_enabled: false,
             custom_engines: Vec::new(),
             dns_mode: DnsMode::Cloudflare,
+            auto_park_delay: AutoParkDelay::FiveMinutes,
         };
         store
             .apply_and_save(&tmp_dir, custom.clone())
@@ -931,6 +991,7 @@ mod tests {
             auto_update_enabled: true,
             custom_engines: Vec::new(),
             dns_mode: DnsMode::System,
+            auto_park_delay: AutoParkDelay::Immediate,
         };
         store
             .apply_and_save(&tmp_dir, saved_initial.clone())
@@ -955,6 +1016,7 @@ mod tests {
             auto_update_enabled: false,
             custom_engines: Vec::new(),
             dns_mode: DnsMode::Cloudflare,
+            auto_park_delay: AutoParkDelay::FifteenMinutes,
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");

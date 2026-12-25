@@ -36,21 +36,23 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN, COREWEBVIEW2_DOWNLOAD_STATE,
     COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_28,
-    ICoreWebView2BytesReceivedChangedEventHandler, ICoreWebView2Controller, ICoreWebView2Deferral,
-    ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2DownloadOperation,
-    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2DownloadStartingEventHandler,
-    ICoreWebView2Environment, ICoreWebView2Environment15, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2Find, ICoreWebView2FindActiveMatchIndexChangedEventHandler,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_8,
+    ICoreWebView2_28, ICoreWebView2BytesReceivedChangedEventHandler, ICoreWebView2Controller,
+    ICoreWebView2Deferral, ICoreWebView2DocumentTitleChangedEventHandler,
+    ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
+    ICoreWebView2DownloadStartingEventHandler, ICoreWebView2Environment,
+    ICoreWebView2Environment15, ICoreWebView2EnvironmentOptions, ICoreWebView2Find,
+    ICoreWebView2FindActiveMatchIndexChangedEventHandler,
     ICoreWebView2FindMatchCountChangedEventHandler, ICoreWebView2FindOptions,
     ICoreWebView2FindStartCompletedHandler, ICoreWebView2HistoryChangedEventHandler,
-    ICoreWebView2NavigationCompletedEventArgs, ICoreWebView2NavigationCompletedEventHandler,
-    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NavigationStartingEventHandler,
-    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2NewWindowRequestedEventHandler,
-    ICoreWebView2SourceChangedEventArgs, ICoreWebView2SourceChangedEventHandler,
-    ICoreWebView2StateChangedEventHandler, ICoreWebView2WebMessageReceivedEventArgs,
-    ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventArgs,
-    ICoreWebView2WebResourceRequestedEventHandler,
+    ICoreWebView2IsDocumentPlayingAudioChangedEventHandler,
+    ICoreWebView2IsMutedChangedEventHandler, ICoreWebView2NavigationCompletedEventArgs,
+    ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventArgs,
+    ICoreWebView2NavigationStartingEventHandler, ICoreWebView2NewWindowRequestedEventArgs,
+    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2SourceChangedEventArgs,
+    ICoreWebView2SourceChangedEventHandler, ICoreWebView2StateChangedEventHandler,
+    ICoreWebView2WebMessageReceivedEventArgs, ICoreWebView2WebMessageReceivedEventHandler,
+    ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2WebResourceRequestedEventHandler,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
@@ -58,10 +60,11 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler,
     FindActiveMatchIndexChangedEventHandler, FindMatchCountChangedEventHandler,
-    FindStartCompletedHandler, HistoryChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    StateChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    pwstr_from_str, take_pwstr,
+    FindStartCompletedHandler, HistoryChangedEventHandler,
+    IsDocumentPlayingAudioChangedEventHandler, IsMutedChangedEventHandler,
+    NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, pwstr_from_str, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows_core::{BOOL, Interface, PCWSTR};
@@ -98,6 +101,12 @@ pub enum WebViewEvent {
         tab_id: TabId,
         epoch: u64,
         title: String,
+    },
+    AudioStateChanged {
+        tab_id: TabId,
+        epoch: u64,
+        is_playing_audio: bool,
+        is_muted: bool,
     },
     NavigationCompleted {
         tab_id: TabId,
@@ -241,6 +250,8 @@ pub struct LiveController {
     pub new_window_token: i64,
     pub download_starting_token: Option<i64>,
     pub web_resource_token: Option<i64>,
+    pub audio_playing_token: Option<i64>,
+    pub muted_changed_token: Option<i64>,
     pub find_controller: Option<ICoreWebView2Find>,
     pub find_options: Option<ICoreWebView2FindOptions>,
     pub find_active_match_token: Option<i64>,
@@ -562,6 +573,13 @@ impl LiveController {
         }
     }
 
+    pub fn set_muted(&self, muted: bool) -> bool {
+        if let Ok(wv8) = self.webview.cast::<ICoreWebView2_8>() {
+            return unsafe { wv8.SetIsMuted(muted) }.is_ok();
+        }
+        false
+    }
+
     pub fn show_print_ui(&self) {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER, ICoreWebView2_16,
@@ -860,6 +878,14 @@ tryRestore();
             if let Some(wr_tok) = self.web_resource_token {
                 let _ = self.webview.remove_WebResourceRequested(wr_tok);
             }
+            if let Ok(wv8) = self.webview.cast::<ICoreWebView2_8>() {
+                if let Some(tok) = self.audio_playing_token {
+                    let _ = wv8.remove_IsDocumentPlayingAudioChanged(tok);
+                }
+                if let Some(tok) = self.muted_changed_token {
+                    let _ = wv8.remove_IsMutedChanged(tok);
+                }
+            }
             let _ = self.controller.SetIsVisible(false);
             let _ = self.controller.Close();
         }
@@ -1109,6 +1135,18 @@ impl WebViewHost {
         self.live = Some(ctrl);
         self.live_active_flag.set(true);
         true
+    }
+
+    pub fn set_tab_muted(&self, tab_id: TabId, muted: bool) -> bool {
+        if let Some(live) = self.live.as_ref()
+            && live.tab_id == tab_id
+        {
+            return live.set_muted(muted);
+        }
+        if let Some(retained) = self.retained_controllers.get(&tab_id) {
+            return retained.set_muted(muted);
+        }
+        false
     }
 
     pub fn park_retained_tab(
@@ -1602,6 +1640,8 @@ impl WebViewHost {
                 register_history_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
             let title_changed_token =
                 register_title_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+            let (audio_playing_token, muted_changed_token) =
+                register_audio_handlers(&webview, tab_id, epoch, Rc::clone(&sink));
 
             let active_find_seq = Rc::new(Cell::new(0u64));
             let (find_controller, find_options, find_active_match_token, find_match_count_token) =
@@ -1628,6 +1668,8 @@ impl WebViewHost {
                 new_window_token,
                 download_starting_token,
                 web_resource_token,
+                audio_playing_token,
+                muted_changed_token,
                 find_controller,
                 find_options,
                 find_active_match_token,
@@ -1650,6 +1692,8 @@ impl WebViewHost {
             register_history_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
         let title_changed_token =
             register_title_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+        let (audio_playing_token, muted_changed_token) =
+            register_audio_handlers(&webview, tab_id, epoch, Rc::clone(&sink));
         let nav_completed_token =
             register_nav_completed(&webview, tab_id, epoch, Rc::clone(&sink))?;
         let web_message_token =
@@ -1718,6 +1762,8 @@ impl WebViewHost {
             new_window_token,
             download_starting_token,
             web_resource_token,
+            audio_playing_token,
+            muted_changed_token,
             find_controller,
             find_options,
             find_active_match_token,
@@ -1993,6 +2039,78 @@ fn register_title_changed(
             .map_err(|e| format!("add_DocumentTitleChanged failed: {e}"))?;
     }
     Ok(token)
+}
+
+fn read_webview_audio_state(wv8: &ICoreWebView2_8) -> (bool, bool) {
+    let mut playing = BOOL(0);
+    let mut muted = BOOL(0);
+    unsafe {
+        let _ = wv8.IsDocumentPlayingAudio(&mut playing);
+        let _ = wv8.IsMuted(&mut muted);
+    }
+    (playing.as_bool(), muted.as_bool())
+}
+
+fn register_audio_handlers(
+    webview: &ICoreWebView2,
+    tab_id: TabId,
+    epoch: u64,
+    sink: EventSink,
+) -> (Option<i64>, Option<i64>) {
+    let Ok(wv8) = webview.cast::<ICoreWebView2_8>() else {
+        return (None, None);
+    };
+
+    let sink_audio = Rc::clone(&sink);
+    let audio_handler: ICoreWebView2IsDocumentPlayingAudioChangedEventHandler =
+        IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender
+                && let Ok(wv8) = wv.cast::<ICoreWebView2_8>()
+            {
+                let (is_playing_audio, is_muted) = read_webview_audio_state(&wv8);
+                sink_audio(WebViewEvent::AudioStateChanged {
+                    tab_id,
+                    epoch,
+                    is_playing_audio,
+                    is_muted,
+                });
+            }
+            Ok(())
+        }));
+    let mut audio_token = 0i64;
+    let audio_tok =
+        if unsafe { wv8.add_IsDocumentPlayingAudioChanged(&audio_handler, &mut audio_token) }
+            .is_ok()
+        {
+            Some(audio_token)
+        } else {
+            None
+        };
+
+    let sink_mute = Rc::clone(&sink);
+    let mute_handler: ICoreWebView2IsMutedChangedEventHandler =
+        IsMutedChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender
+                && let Ok(wv8) = wv.cast::<ICoreWebView2_8>()
+            {
+                let (is_playing_audio, is_muted) = read_webview_audio_state(&wv8);
+                sink_mute(WebViewEvent::AudioStateChanged {
+                    tab_id,
+                    epoch,
+                    is_playing_audio,
+                    is_muted,
+                });
+            }
+            Ok(())
+        }));
+    let mut mute_token = 0i64;
+    let mute_tok = if unsafe { wv8.add_IsMutedChanged(&mute_handler, &mut mute_token) }.is_ok() {
+        Some(mute_token)
+    } else {
+        None
+    };
+
+    (audio_tok, mute_tok)
 }
 
 fn register_nav_completed(

@@ -626,6 +626,8 @@ pub struct TabRecord {
     pub visual_state: TabVisualState,
     pub is_parked: bool,
     pub is_pinned: bool,
+    pub is_playing_audio: bool,
+    pub is_muted: bool,
     pub keep_awake: bool,
     pub group_id: Option<TabGroupId>,
     pub last_active_seq: u64,
@@ -650,6 +652,8 @@ impl TabRecord {
             visual_state: TabVisualState::BlankNewTab,
             is_parked: false,
             is_pinned: false,
+            is_playing_audio: false,
+            is_muted: false,
             keep_awake: false,
             group_id: None,
             last_active_seq: 0,
@@ -674,6 +678,8 @@ impl TabRecord {
             visual_state: TabVisualState::Settings,
             is_parked: false,
             is_pinned: false,
+            is_playing_audio: false,
+            is_muted: false,
             keep_awake: false,
             group_id: None,
             last_active_seq: 0,
@@ -1475,6 +1481,34 @@ impl TabManager {
         closed
     }
 
+    pub fn close_tabs_to_right(&mut self, anchor_id: TabId) -> usize {
+        let Some(anchor_idx) = self.index_of_id(anchor_id) else {
+            return 0;
+        };
+        let active_id = self.active_tab_id();
+        let mut closed = 0usize;
+        let mut i = self.tabs.len();
+        while i > anchor_idx + 1 {
+            i -= 1;
+            if !self.tabs[i].is_pinned {
+                self.record_recently_closed_tab(i);
+                self.tabs.remove(i);
+                closed += 1;
+            }
+        }
+        if let Some(new_active) = self.index_of_id(active_id) {
+            self.active_index = new_active;
+        } else if let Some(anchor_pos) = self.index_of_id(anchor_id) {
+            self.active_index = anchor_pos;
+        } else {
+            self.active_index = self.tabs.len().saturating_sub(1);
+        }
+        if closed > 0 {
+            self.bump_epoch();
+        }
+        closed
+    }
+
     pub fn search_tabs(&self, query: &str) -> Vec<(usize, TabId)> {
         let q = query.trim().to_lowercase();
         let mut matches: Vec<(usize, TabId, u64)> = self
@@ -1600,6 +1634,12 @@ mod tests {
         let closed = mgr.close_other_tabs(id3);
         assert_eq!(closed, 1);
         assert_eq!(mgr.tabs().len(), 2);
+
+        // Close tabs to the right closes non-pinned tabs to the right of anchor
+        let (id4, _) = mgr.add_blank_tab(true);
+        let (_id5, _) = mgr.add_blank_tab(true);
+        assert_eq!(mgr.close_tabs_to_right(id4), 1);
+        assert!(mgr.index_of_id(id4).is_some());
     }
 
     #[test]
