@@ -65,11 +65,6 @@ pub enum UpdateDownloadState {
         download_url: String,
         notes: String,
     },
-    PortableAvailable {
-        version: String,
-        download_url: String,
-        notes: String,
-    },
     Failed {
         version: String,
         detail: String,
@@ -1058,6 +1053,9 @@ pub fn is_installed_copy() -> bool {
         return false;
     };
     let exe_canon = fs::canonicalize(exe_dir).unwrap_or_else(|_| exe_dir.to_path_buf());
+    if exe_canon.join("unins000.exe").is_file() {
+        return true;
+    }
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let default_dir = PathBuf::from(local_app).join("Programs").join("KitBW");
         let def_canon = fs::canonicalize(&default_dir).unwrap_or(default_dir);
@@ -1324,12 +1322,13 @@ pub fn download_verified_installer_blocking(
     Ok(final_path)
 }
 
-pub fn spawn_installer_handoff_and_relaunch(
+pub fn build_installer_handoff_script(
     pid: u32,
     installer_path: &Path,
     exe_path: &Path,
     profile_dir_override: Option<&Path>,
-) -> Result<(), String> {
+    portable_target_dir: Option<&Path>,
+) -> String {
     let inst_q = installer_path.to_string_lossy().replace('\'', "''");
     let exe_q = exe_path.to_string_lossy().replace('\'', "''");
     let prof_arg = if let Some(p) = profile_dir_override {
@@ -1338,10 +1337,32 @@ pub fn spawn_installer_handoff_and_relaunch(
     } else {
         "@('--reopen-session')".to_string()
     };
-    let script = format!(
+    let inst_args = if let Some(dir) = portable_target_dir {
+        let dq = dir.to_string_lossy().replace('\'', "''");
+        format!("'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/DIR={dq}'")
+    } else {
+        "'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'".to_string()
+    };
+    format!(
         "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
-         $p = Start-Process -FilePath '{inst_q}' -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru; \
+         $p = Start-Process -FilePath '{inst_q}' -ArgumentList {inst_args} -Wait -PassThru; \
          if ($p.ExitCode -eq 0) {{ Start-Process -FilePath '{exe_q}' -ArgumentList {prof_arg} }}"
+    )
+}
+
+pub fn spawn_installer_handoff_and_relaunch(
+    pid: u32,
+    installer_path: &Path,
+    exe_path: &Path,
+    profile_dir_override: Option<&Path>,
+    portable_target_dir: Option<&Path>,
+) -> Result<(), String> {
+    let script = build_installer_handoff_script(
+        pid,
+        installer_path,
+        exe_path,
+        profile_dir_override,
+        portable_target_dir,
     );
     let ps_path = std::env::var("WINDIR")
         .map(|w| format!("{w}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
@@ -1563,5 +1584,20 @@ mod tests {
         assert!(validate_report_endpoint_url("http://127.0.0.1:8787/report").is_ok());
         assert!(validate_report_endpoint_url("http://example.com/report").is_err());
         assert!(validate_report_endpoint_url("ftp://example.com/report").is_err());
+    }
+
+    #[test]
+    fn test_build_installer_handoff_script_installed_and_portable() {
+        let inst = Path::new(r"C:\Temp\KitBrowser-Setup-x64-1.4.5.exe");
+        let exe = Path::new(r"C:\Users\Test\KitBrowser\kitbw.exe");
+        let installed_script = build_installer_handoff_script(42, inst, exe, None, None);
+        assert!(installed_script.contains("'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'"));
+        assert!(!installed_script.contains("/NOICONS"));
+        assert!(installed_script.contains("@('--reopen-session')"));
+
+        let port_dir = Path::new(r"C:\Users\Test\KitBrowser");
+        let portable_script = build_installer_handoff_script(42, inst, exe, None, Some(port_dir));
+        assert!(portable_script.contains("'/NOICONS'"));
+        assert!(portable_script.contains("'/DIR=C:\\Users\\Test\\KitBrowser'"));
     }
 }

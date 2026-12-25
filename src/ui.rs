@@ -368,6 +368,7 @@ enum HitTarget {
     SettingsEditCustomEngineButton(usize),
     SettingsRemoveCustomEngineButton(usize),
     ErrorSwitchSystemDnsButton,
+    ToolbarUpdateButton,
     ToolbarDnsButton,
     DnsPopupCloseButton,
     DnsPopupToggleButton,
@@ -574,6 +575,7 @@ struct LayoutMetrics {
     st_network_dns_retry_rect: RECT,
     st_network_dns_switch_system_rect: RECT,
     error_dns_system_btn_rect: RECT,
+    toolbar_update_btn_rect: RECT,
     toolbar_dns_btn_rect: RECT,
     dns_popup_rect: RECT,
     dns_popup_close_rect: RECT,
@@ -873,6 +875,7 @@ pub struct BrowserApp {
     update_download_state: crate::updater::UpdateDownloadState,
     update_bg_started: bool,
     update_is_installed_copy: bool,
+    update_auto_install_on_ready: bool,
     dns_manager: crate::dns::DnsManager,
     dns_popup_open: bool,
     dns_env_retry_pending: Option<(TabId, u64, String, u8)>,
@@ -1391,6 +1394,7 @@ impl BrowserApp {
             update_download_state: crate::updater::UpdateDownloadState::Idle,
             update_bg_started: false,
             update_is_installed_copy: crate::updater::is_installed_copy(),
+            update_auto_install_on_ready: false,
             dns_manager,
             dns_popup_open: false,
             dns_env_retry_pending: None,
@@ -1626,6 +1630,22 @@ impl BrowserApp {
             WM_APP_UPDATE_DOWNLOAD_UPDATED => {
                 if let Ok(guard) = app.update_download_slot.lock() {
                     app.update_download_state = guard.clone();
+                }
+                if app.update_auto_install_on_ready {
+                    match app.update_download_state.clone() {
+                        crate::updater::UpdateDownloadState::ReadyToInstall {
+                            installer_path,
+                            ..
+                        } => {
+                            app.update_auto_install_on_ready = false;
+                            app.perform_update_and_restart(&installer_path);
+                            return LRESULT(0);
+                        }
+                        crate::updater::UpdateDownloadState::Failed { .. } => {
+                            app.update_auto_install_on_ready = false;
+                        }
+                        _ => {}
+                    }
                 }
                 app.recompute_layout();
                 unsafe {
@@ -3140,8 +3160,37 @@ impl BrowserApp {
             right: dns_right,
             bottom: btn_y + btn_size,
         };
-        let pill_right = (self.layout.toolbar_dns_btn_rect.left - self.layout.scale(8))
-            .max(nav_x + self.layout.scale(76));
+        let show_toolbar_update = matches!(
+            self.update_download_state,
+            crate::updater::UpdateDownloadState::ReadyToInstall { .. }
+        ) || (self.update_auto_install_on_ready
+            && matches!(
+                self.update_download_state,
+                crate::updater::UpdateDownloadState::Downloading { .. }
+            ))
+            || matches!(
+                self.update_result,
+                Some(crate::updater::UpdateCheckOutcome::UpdateAvailable {
+                    manifest_url: Some(_),
+                    ..
+                })
+            );
+        let pill_right = if show_toolbar_update && width >= self.layout.scale(520) {
+            let upd_w = self.layout.scale(76);
+            let upd_right = self.layout.toolbar_dns_btn_rect.left - self.layout.scale(6);
+            self.layout.toolbar_update_btn_rect = RECT {
+                left: (upd_right - upd_w).max(nav_x + self.layout.scale(80)),
+                top: btn_y,
+                right: upd_right,
+                bottom: btn_y + btn_size,
+            };
+            (self.layout.toolbar_update_btn_rect.left - self.layout.scale(8))
+                .max(nav_x + self.layout.scale(76))
+        } else {
+            self.layout.toolbar_update_btn_rect = RECT::default();
+            (self.layout.toolbar_dns_btn_rect.left - self.layout.scale(8))
+                .max(nav_x + self.layout.scale(76))
+        };
         self.layout.address_pill_rect = RECT {
             left: nav_x,
             top: pill_y,
@@ -4346,10 +4395,28 @@ impl BrowserApp {
                     bottom: y2 + b_h,
                 };
                 let mut next_x = self.layout.st_about_check_updates_rect.right + 10;
+                let has_manifest_update = matches!(
+                    self.update_result,
+                    Some(crate::updater::UpdateCheckOutcome::UpdateAvailable {
+                        manifest_url: Some(_),
+                        ..
+                    })
+                );
                 self.layout.st_about_restart_or_retry_rect = match &self.update_download_state {
                     crate::updater::UpdateDownloadState::ReadyToInstall { .. }
                     | crate::updater::UpdateDownloadState::Failed { .. } => {
                         let w = self.layout.scale(172);
+                        let rc = RECT {
+                            left: next_x,
+                            top: y2,
+                            right: next_x + w,
+                            bottom: y2 + b_h,
+                        };
+                        next_x = rc.right + 10;
+                        rc
+                    }
+                    crate::updater::UpdateDownloadState::Idle if has_manifest_update => {
+                        let w = self.layout.scale(144);
                         let rc = RECT {
                             left: next_x,
                             top: y2,
@@ -11636,6 +11703,9 @@ impl BrowserApp {
         if self.download_unread_completed > 0 && pt_in_rect(self.layout.toolbar_dl_badge_rect, pt) {
             return HitTarget::ToolbarDownloadBadge;
         }
+        if pt_in_rect(self.layout.toolbar_update_btn_rect, pt) {
+            return HitTarget::ToolbarUpdateButton;
+        }
         if pt_in_rect(self.layout.toolbar_dns_btn_rect, pt) {
             return HitTarget::ToolbarDnsButton;
         }
@@ -12726,6 +12796,9 @@ impl BrowserApp {
                     self.recompute_layout();
                     self.sync_library_panel_popup();
                 }
+                HitTarget::ToolbarUpdateButton => {
+                    self.handle_update_restart_or_retry();
+                }
                 HitTarget::ToolbarDnsButton => {
                     self.toggle_dns_popup();
                 }
@@ -13163,6 +13236,7 @@ impl BrowserApp {
             | HitTarget::SettingsDefaultBrowserButton
             | HitTarget::SettingsCheckUpdatesButton
             | HitTarget::SettingsOpenUpdateUrlButton
+            | HitTarget::ToolbarUpdateButton
             | HitTarget::ToolbarDnsButton
             | HitTarget::DnsPopupCloseButton
             | HitTarget::DnsPopupToggleButton
@@ -19309,6 +19383,43 @@ impl BrowserApp {
             );
         }
 
+        // One-click Update toolbar pill when an update is available or staged
+        if self.layout.toolbar_update_btn_rect.right > self.layout.toolbar_update_btn_rect.left {
+            let urc = self.layout.toolbar_update_btn_rect;
+            let uhov = self.hover_target == HitTarget::ToolbarUpdateButton;
+            let uprs = self.pressed_target == HitTarget::ToolbarUpdateButton;
+            let ubg = if uprs {
+                pal.bg_btn_pressed
+            } else if uhov {
+                pal.accent_subtle
+            } else {
+                pal.accent
+            };
+            let utext = if uhov || uprs {
+                pal.text_primary
+            } else {
+                pal.bg_canvas
+            };
+            let ulabel = if matches!(
+                self.update_download_state,
+                crate::updater::UpdateDownloadState::Downloading { .. }
+            ) {
+                "Updating..."
+            } else {
+                "Update"
+            };
+            draw_round_box(hdc, urc, self.layout.scale(9), ubg, pal.accent);
+            let mut ut_rc = urc;
+            draw_text_line(
+                hdc,
+                ulabel,
+                &mut ut_rc,
+                self.fonts.small_font,
+                utext,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
         // Secure DNS toolbar button beside the address bar
         {
             let dx_rc = self.layout.toolbar_dns_btn_rect;
@@ -22463,10 +22574,13 @@ impl BrowserApp {
             if self.layout.st_about_restart_or_retry_rect.right
                 > self.layout.st_about_restart_or_retry_rect.left
             {
-                let is_ready = matches!(
-                    self.update_download_state,
-                    crate::updater::UpdateDownloadState::ReadyToInstall { .. }
-                );
+                let btn_label = match &self.update_download_state {
+                    crate::updater::UpdateDownloadState::ReadyToInstall { .. } => {
+                        "Update and restart"
+                    }
+                    crate::updater::UpdateDownloadState::Idle => "Update now",
+                    _ => "Retry download",
+                };
                 draw_round_box(
                     hdc,
                     self.layout.st_about_restart_or_retry_rect,
@@ -22477,11 +22591,7 @@ impl BrowserApp {
                 let mut rr_tr = self.layout.st_about_restart_or_retry_rect;
                 draw_text_line(
                     hdc,
-                    if is_ready {
-                        "Update and restart"
-                    } else {
-                        "Retry download"
-                    },
+                    btn_label,
                     &mut rr_tr,
                     self.fonts.ui_bold_font,
                     pal.bg_canvas,
@@ -22533,11 +22643,6 @@ impl BrowserApp {
                 }
                 crate::updater::UpdateDownloadState::ReadyToInstall { version, .. } => {
                     format!("KitBrowser {version} verified and ready to install.")
-                }
-                crate::updater::UpdateDownloadState::PortableAvailable { version, .. } => {
-                    format!(
-                        "Update available: KitBrowser {version} (portable copy — use Open download page)."
-                    )
                 }
                 crate::updater::UpdateDownloadState::Failed { detail, .. } => {
                     format!("Update download/verification failed: {detail}")
@@ -22596,9 +22701,10 @@ impl BrowserApp {
                     right: mp.right - self.layout.scale(12),
                     bottom: st_rc.bottom + self.layout.scale(68),
                 };
+                let clean_notes = strip_markdown_for_about(notes_txt);
                 draw_text_line(
                     hdc,
-                    notes_txt.trim(),
+                    &clean_notes,
                     &mut notes_rc,
                     self.fonts.small_font,
                     pal.text_secondary,
@@ -24709,15 +24815,9 @@ impl BrowserApp {
         else {
             return;
         };
-        if !self.update_is_installed_copy {
-            self.update_download_state = crate::updater::UpdateDownloadState::PortableAvailable {
-                version: latest_version,
-                download_url,
-                notes,
-            };
-            return;
-        }
-        if let Some(m_url) = manifest_url {
+        if self.settings.effective().auto_update_enabled
+            && let Some(m_url) = manifest_url
+        {
             self.start_verified_update_download(latest_version, download_url, notes, m_url);
         }
     }
@@ -24800,7 +24900,20 @@ impl BrowserApp {
     pub fn handle_update_restart_or_retry(&mut self) {
         match self.update_download_state.clone() {
             crate::updater::UpdateDownloadState::ReadyToInstall { installer_path, .. } => {
+                self.update_auto_install_on_ready = false;
                 self.perform_update_and_restart(&installer_path);
+            }
+            crate::updater::UpdateDownloadState::Idle => {
+                if let Some(crate::updater::UpdateCheckOutcome::UpdateAvailable {
+                    latest_version,
+                    download_url,
+                    notes,
+                    manifest_url: Some(m_url),
+                }) = self.update_result.clone()
+                {
+                    self.update_auto_install_on_ready = true;
+                    self.start_verified_update_download(latest_version, download_url, notes, m_url);
+                }
             }
             crate::updater::UpdateDownloadState::Failed {
                 version,
@@ -24814,6 +24927,7 @@ impl BrowserApp {
                     }
                     _ => String::new(),
                 };
+                self.update_auto_install_on_ready = true;
                 self.start_verified_update_download(version, download_url, notes, m_url);
             }
             _ => {}
@@ -24833,11 +24947,17 @@ impl BrowserApp {
         } else {
             None
         };
+        let portable_target_dir = if !self.update_is_installed_copy {
+            exe_path.parent()
+        } else {
+            None
+        };
         if let Err(err) = crate::updater::spawn_installer_handoff_and_relaunch(
             std::process::id(),
             installer_path,
             &exe_path,
             explicit_prof,
+            portable_target_dir,
         ) {
             self.update_download_state = crate::updater::UpdateDownloadState::Failed {
                 version: crate::updater::CURRENT_APP_VERSION.to_string(),
@@ -28588,6 +28708,16 @@ fn build_issue_report_json(
     )
 }
 
+fn strip_markdown_for_about(raw: &str) -> String {
+    raw.lines()
+        .map(|line| line.trim().trim_start_matches('#').trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("  ")
+        .replace("**", "")
+        .replace('`', "")
+}
+
 const GITHUB_NEW_ISSUE_URL: &str = "https://github.com/luqisdev/KitBrowser/issues/new";
 
 fn get_edit_window_text(hwnd: HWND) -> String {
@@ -31209,5 +31339,17 @@ mod tests {
             Some("https://example.com/page"),
             None,
         ));
+    }
+
+    #[test]
+    fn strip_markdown_for_about_cleans_headings_bold_and_code() {
+        let raw =
+            "# KitBrowser v1.4.4\n\n## What's New\n- **Report an issue** with `WebMessageReceived`";
+        let clean = strip_markdown_for_about(raw);
+        assert!(!clean.contains('#'));
+        assert!(!clean.contains("**"));
+        assert!(!clean.contains('`'));
+        assert!(clean.contains("KitBrowser v1.4.4"));
+        assert!(clean.contains("Report an issue"));
     }
 }
