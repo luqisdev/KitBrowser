@@ -1,6 +1,6 @@
 [package]
 name = "kitbw"
-version = "1.4.8"
+version = "1.4.9"
 edition = "2024"
 license = "GPL-3.0-only"
 description = "KitBrowser: low-memory Win32 + WebView2 browser for Windows x64 (GPL-3.0-only with Section 7 WebView2Loader.dll permission)"

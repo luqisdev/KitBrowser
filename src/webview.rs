@@ -38,10 +38,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_4, ICoreWebView2_8,
     ICoreWebView2_28, ICoreWebView2BytesReceivedChangedEventHandler, ICoreWebView2Controller,
-    ICoreWebView2Deferral, ICoreWebView2DocumentTitleChangedEventHandler,
-    ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
-    ICoreWebView2DownloadStartingEventHandler, ICoreWebView2Environment,
-    ICoreWebView2Environment15, ICoreWebView2EnvironmentOptions, ICoreWebView2Find,
+    ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, ICoreWebView2Deferral,
+    ICoreWebView2DocumentTitleChangedEventHandler, ICoreWebView2DownloadOperation,
+    ICoreWebView2DownloadStartingEventArgs, ICoreWebView2DownloadStartingEventHandler,
+    ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Environment15,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Find,
     ICoreWebView2FindActiveMatchIndexChangedEventHandler,
     ICoreWebView2FindMatchCountChangedEventHandler, ICoreWebView2FindOptions,
     ICoreWebView2FindStartCompletedHandler, ICoreWebView2HistoryChangedEventHandler,
@@ -918,6 +919,7 @@ pub struct WebViewHost {
     live_active_flag: Rc<Cell<bool>>,
     last_parent_hwnd: HWND,
     dns_additional_args: Option<String>,
+    is_private: bool,
 }
 
 impl WebViewHost {
@@ -957,7 +959,12 @@ impl WebViewHost {
             live_active_flag: Rc::new(Cell::new(false)),
             last_parent_hwnd: HWND::default(),
             dns_additional_args: None,
+            is_private: false,
         }
+    }
+
+    pub fn set_is_private(&mut self, is_private: bool) {
+        self.is_private = is_private;
     }
 
     pub fn close_ephemeral_clear_controller(&self) {
@@ -1022,12 +1029,25 @@ impl WebViewHost {
     }
 
     fn build_env_options(&self) -> Option<ICoreWebView2EnvironmentOptions> {
-        let args = self.dns_additional_args.as_ref()?;
+        let cache_arg = "--disk-cache-size=134217728";
+        let combined = match self.dns_additional_args.as_deref() {
+            Some(dns) if !dns.trim().is_empty() => format!("{dns} {cache_arg}"),
+            _ => cache_arg.to_string(),
+        };
         let opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
-            opts.set_additional_browser_arguments(args.clone());
+            opts.set_additional_browser_arguments(combined);
         }
         Some(opts.into())
+    }
+
+    fn create_controller_for_hwnd(
+        &self,
+        env: &ICoreWebView2Environment,
+        hwnd: HWND,
+        handler: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+    ) -> windows_core::Result<()> {
+        create_controller_with_privacy(self.is_private, env, hwnd, handler)
     }
 
     pub fn scroll_restore_enabled(&self) -> bool {
@@ -1271,7 +1291,10 @@ impl WebViewHost {
                 Ok(())
             },
         ));
-        if unsafe { env.CreateCoreWebView2Controller(hwnd, &handler) }.is_err() {
+        if self
+            .create_controller_for_hwnd(env, hwnd, &handler)
+            .is_err()
+        {
             self.anchor_creating.set(false);
             if let Some(ret) = self.retiring_controller.borrow_mut().take() {
                 ret.close_and_unregister();
@@ -1493,10 +1516,8 @@ impl WebViewHost {
             },
         ));
 
-        unsafe {
-            env.CreateCoreWebView2Controller(hwnd, &handler)
-                .map_err(|e| format!("CreateCoreWebView2Controller call failed: {e}"))
-        }
+        self.create_controller_for_hwnd(env, hwnd, &handler)
+            .map_err(|e| format!("CreateCoreWebView2Controller call failed: {e}"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2039,6 +2060,24 @@ fn register_title_changed(
             .map_err(|e| format!("add_DocumentTitleChanged failed: {e}"))?;
     }
     Ok(token)
+}
+
+fn create_controller_with_privacy(
+    is_private: bool,
+    env: &ICoreWebView2Environment,
+    hwnd: HWND,
+    handler: &ICoreWebView2CreateCoreWebView2ControllerCompletedHandler,
+) -> windows_core::Result<()> {
+    if is_private
+        && let Ok(env10) = env.cast::<ICoreWebView2Environment10>()
+        && let Ok(opts) = unsafe { env10.CreateCoreWebView2ControllerOptions() }
+    {
+        unsafe {
+            let _ = opts.SetIsInPrivateModeEnabled(true);
+            return env10.CreateCoreWebView2ControllerWithOptions(hwnd, &opts, handler);
+        }
+    }
+    unsafe { env.CreateCoreWebView2Controller(hwnd, handler) }
 }
 
 fn read_webview_audio_state(wv8: &ICoreWebView2_8) -> (bool, bool) {
@@ -2843,6 +2882,7 @@ impl WebViewHost {
             return clear_webview_site_data_for_origin(&wv, &origin, sink);
         }
         let eph_slot = Rc::clone(&self.ephemeral_clear_controller);
+        let is_private = self.is_private;
         let run_on_env =
             move |env: &ICoreWebView2Environment,
                   parent_hwnd: HWND,
@@ -2897,7 +2937,7 @@ impl WebViewHost {
                         Ok(())
                     },
                 ));
-                unsafe { env.CreateCoreWebView2Controller(parent_hwnd, &handler) }.is_ok()
+                create_controller_with_privacy(is_private, env, parent_hwnd, &handler).is_ok()
             };
 
         if let Some(env) = &self.environment {

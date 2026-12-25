@@ -980,21 +980,13 @@ impl BrowserApp {
         let telemetry = TelemetryLogger::new(start_instant, bench_opts.log_path.clone());
 
         let is_private = bench_opts.private_mode;
-        let private_temp_dir = if is_private {
-            let dir = std::env::temp_dir().join(format!(
-                "kitbw_private_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos()
-            ));
-            Some(dir)
-        } else {
-            None
-        };
-        let profile_mode = if let Some(ref priv_dir) = private_temp_dir {
-            crate::profile::ProfileMode::ExplicitDir(priv_dir.clone())
+        let private_temp_dir: Option<std::path::PathBuf> = None;
+        let profile_mode = if is_private
+            && matches!(
+                bench_opts.profile_mode,
+                crate::profile::ProfileMode::PersistentDefault
+            ) {
+            crate::profile::ProfileMode::InPrivateShared
         } else {
             bench_opts.profile_mode.clone()
         };
@@ -1251,8 +1243,15 @@ impl BrowserApp {
             bench_opts.scroll_restore_enabled,
             bench_opts.early_nav_dispatch,
         );
+        webview_host.set_is_private(is_private);
         if dns_manager.mode == crate::settings::DnsMode::Cloudflare {
             let _ = webview_host.set_dns_browser_args(dns_manager.additional_browser_arguments());
+        }
+        if !is_private && bench_opts.log_path.is_none() {
+            let udf_cleanup = profile_guard.user_data_folder.clone();
+            std::thread::spawn(move || {
+                cleanup_stale_temp_and_updates(&udf_cleanup);
+            });
         }
 
         let site_zooms = if is_private {
@@ -7702,11 +7701,30 @@ impl BrowserApp {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_AUTO_PARK);
             }
+        } else {
+            self.schedule_next_auto_park_timer();
         }
         if !self.hwnd.is_invalid() {
             unsafe {
                 let _ = InvalidateRect(Some(self.hwnd), Some(&self.layout.tab_strip_rect), false);
             }
+        }
+    }
+
+    fn schedule_next_auto_park_timer(&self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
+        let now = Instant::now();
+        let Some(earliest) = self.auto_park_deadlines.values().min().copied() else {
+            return;
+        };
+        let wait_ms = earliest
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1000, 900_000) as u32;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_AUTO_PARK, wait_ms, None);
         }
     }
 
@@ -10417,11 +10435,7 @@ impl BrowserApp {
                     tab_id,
                     Instant::now() + std::time::Duration::from_secs(delay_s),
                 );
-                if !self.hwnd.is_invalid() {
-                    unsafe {
-                        let _ = SetTimer(Some(self.hwnd), TIMER_AUTO_PARK, 10_000, None);
-                    }
-                }
+                self.schedule_next_auto_park_timer();
                 self.telemetry.log_event(
                     "controller_retained_delayed_park",
                     &format!("\"tab_id\":{tab_id},\"delay_secs\":{delay_s}"),
@@ -32670,6 +32684,45 @@ unsafe extern "system" fn site_info_popup_wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn cleanup_stale_temp_and_updates(user_data_folder: &std::path::Path) {
+    let cutoff = std::time::Duration::from_secs(24 * 3600);
+    let now = std::time::SystemTime::now();
+    let is_old = |meta: &std::fs::Metadata| -> bool {
+        meta.modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > cutoff)
+    };
+
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("kitbw_private_") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            } else if s.starts_with("kitbw_update_")
+                && let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && is_old(&meta)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    let updates_dir = user_data_folder.join("updates");
+    if let Ok(entries) = std::fs::read_dir(updates_dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+                && is_old(&meta)
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 

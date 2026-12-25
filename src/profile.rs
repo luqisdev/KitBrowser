@@ -11,6 +11,9 @@ pub enum ProfileMode {
     ExplicitDir(PathBuf),
     /// Per-PID temporary profile (`--ephemeral-profile`): `%TEMP%\kitbw_wv2_udf_<PID>`
     EphemeralPerProcess,
+    /// Shared InPrivate WebView2 directory (`%LOCALAPPDATA%\kitbw\InPrivate`), used with
+    /// `ICoreWebView2ControllerOptions::SetIsInPrivateModeEnabled(true)` so zero `%TEMP%` folders are created.
+    InPrivateShared,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +39,7 @@ pub struct ProfileGuard {
     pub mode: ProfileMode,
     pub user_data_folder: PathBuf,
     pub lock_file_path: PathBuf,
-    _lock_file: File,
+    _lock_file: Option<File>,
 }
 
 impl ProfileGuard {
@@ -49,6 +52,7 @@ impl ProfileGuard {
             ProfileMode::PersistentDefault => "persistent_local_app_data",
             ProfileMode::ExplicitDir(_) => "explicit_profile_dir",
             ProfileMode::EphemeralPerProcess => "ephemeral_temp_profile",
+            ProfileMode::InPrivateShared => "inprivate_shared",
         }
     }
 }
@@ -103,6 +107,17 @@ pub fn resolve_and_lock_profile(
         }
         ProfileMode::EphemeralPerProcess => {
             std::env::temp_dir().join(format!("kitbw_wv2_udf_{}", std::process::id()))
+        }
+        ProfileMode::InPrivateShared => {
+            let base = if let Some(ov) = local_app_data_override {
+                ov.to_path_buf()
+            } else {
+                match std::env::var_os("LOCALAPPDATA") {
+                    Some(val) if !val.is_empty() => PathBuf::from(val),
+                    _ => std::env::temp_dir(),
+                }
+            };
+            base.join("kitbw").join("InPrivate")
         }
     };
 
@@ -164,6 +179,15 @@ pub fn resolve_and_lock_profile(
         }
     }
 
+    if matches!(mode, ProfileMode::InPrivateShared) {
+        return Ok(ProfileGuard {
+            mode: mode.clone(),
+            user_data_folder: target_dir,
+            lock_file_path: PathBuf::new(),
+            _lock_file: None,
+        });
+    }
+
     let lock_file_path = target_dir.join("kitbw_profile.lock");
     // Acquire exclusive lock (share_mode(0) = no sharing on Windows).
     // The OS kernel releases the handle automatically when this kitbw process exits.
@@ -183,7 +207,7 @@ pub fn resolve_and_lock_profile(
                 mode: mode.clone(),
                 user_data_folder: target_dir,
                 lock_file_path,
-                _lock_file: lock_file,
+                _lock_file: Some(lock_file),
             })
         }
         Err(err) => {
