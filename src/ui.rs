@@ -87,6 +87,9 @@ const WM_APP_WEBVIEW_EVENT: u32 = WM_USER + 42;
 const WM_APP_WINDOW_READY: u32 = WM_USER + 43;
 const WM_APP_UPDATE_CHECK_DONE: u32 = WM_USER + 44;
 const WM_APP_UPDATE_DOWNLOAD_UPDATED: u32 = WM_USER + 45;
+const WM_APP_SEARCH_SUGGESTIONS_READY: u32 = WM_USER + 47;
+
+type SearchSuggestResultSlot = std::sync::Arc<std::sync::Mutex<Option<(u64, String, Vec<String>)>>>;
 const WM_APP_DNS_STATUS_CHANGED: u32 = WM_USER + 46;
 const TIMER_AUTO_UPDATE_CHECK: usize = 201;
 const TIMER_DNS_ENV_RETRY: usize = 202;
@@ -128,6 +131,7 @@ const TIMER_SETTINGS_VERIFY_SUITE: usize = 2018;
 const TIMER_PHASE13_UI_VERIFY_SUITE: usize = 2019;
 const TIMER_NAV_STALL_TIMEOUT: usize = 2020;
 const TIMER_UI_ANIMATION: usize = 2021;
+const TIMER_SEARCH_SUGGEST_DEBOUNCE: usize = 2030;
 
 const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
 const ANIM_TAB_INSERT_MS: f32 = 210.0;
@@ -279,6 +283,7 @@ enum HitTarget {
     TabOverflowPrevButton,
     TabOverflowNextButton,
     NewTabButton,
+    NewPrivateTabButton,
     BackButton,
     ForwardButton,
     ReloadButton,
@@ -492,6 +497,7 @@ struct LayoutMetrics {
     tab_overflow_next_btn_rect: RECT,
     tab_overflow_badge_rect: RECT,
     new_tab_btn_rect: RECT,
+    private_tab_btn_rect: RECT,
     back_btn_rect: RECT,
     forward_btn_rect: RECT,
     reload_btn_rect: RECT,
@@ -881,6 +887,12 @@ pub struct BrowserApp {
     dns_env_retry_pending: Option<(TabId, u64, String, u8)>,
     addr_suggest_hwnd: HWND,
     addr_suggest_items: Vec<AddressSuggestion>,
+    recent_searches: Vec<String>,
+    search_suggest_seq: u64,
+    search_suggest_pending_query: String,
+    search_suggest_live_query: String,
+    search_suggest_live_items: Vec<String>,
+    search_suggest_result: SearchSuggestResultSlot,
     addr_suggest_selected: Option<usize>,
     addr_suggest_hover: Option<usize>,
     addr_suggest_typed_query: String,
@@ -1400,6 +1412,12 @@ impl BrowserApp {
             dns_env_retry_pending: None,
             addr_suggest_hwnd: HWND::default(),
             addr_suggest_items: Vec::new(),
+            recent_searches: Vec::new(),
+            search_suggest_seq: 0,
+            search_suggest_pending_query: String::new(),
+            search_suggest_live_query: String::new(),
+            search_suggest_live_items: Vec::new(),
+            search_suggest_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
             addr_suggest_selected: None,
             addr_suggest_hover: None,
             addr_suggest_typed_query: String::new(),
@@ -1651,6 +1669,10 @@ impl BrowserApp {
                 unsafe {
                     let _ = InvalidateRect(Some(app.hwnd), None, false);
                 }
+                LRESULT(0)
+            }
+            WM_APP_SEARCH_SUGGESTIONS_READY => {
+                app.on_live_search_suggestions_ready();
                 LRESULT(0)
             }
             WM_APP_DNS_STATUS_CHANGED => {
@@ -2948,15 +2970,22 @@ impl BrowserApp {
                 cursor_x += anim_w + tab_gap;
             }
 
-            let raw_nb_left =
-                (cursor_x + self.layout.scale(2)).min(tab_area_right - pad_x - new_btn_size);
+            let priv_gap = self.layout.scale(4);
+            let max_nb_left = (tab_area_right - pad_x - new_btn_size * 2 - priv_gap).max(pad_x);
+            let raw_nb_left = (cursor_x + self.layout.scale(2)).min(max_nb_left);
             let nb_left = self
                 .animated_new_tab_btn_x(raw_nb_left)
-                .clamp(pad_x, (tab_area_right - pad_x - new_btn_size).max(pad_x));
+                .clamp(pad_x, max_nb_left);
             self.layout.new_tab_btn_rect = RECT {
                 left: nb_left,
                 top: nb_top,
                 right: nb_left + new_btn_size,
+                bottom: nb_top + new_btn_size,
+            };
+            self.layout.private_tab_btn_rect = RECT {
+                left: self.layout.new_tab_btn_rect.right + priv_gap,
+                top: nb_top,
+                right: self.layout.new_tab_btn_rect.right + priv_gap + new_btn_size,
                 bottom: nb_top + new_btn_size,
             };
         } else {
@@ -2970,10 +2999,17 @@ impl BrowserApp {
                 self.layout.scale(68)
             };
 
-            self.layout.new_tab_btn_rect = RECT {
+            self.layout.private_tab_btn_rect = RECT {
                 left: right_edge - new_btn_size,
                 top: nb_top,
                 right: right_edge,
+                bottom: nb_top + new_btn_size,
+            };
+            let nb_right = self.layout.private_tab_btn_rect.left - ov_gap;
+            self.layout.new_tab_btn_rect = RECT {
+                left: nb_right - new_btn_size,
+                top: nb_top,
+                right: nb_right,
                 bottom: nb_top + new_btn_size,
             };
             let next_right = self.layout.new_tab_btn_rect.left - ov_gap;
@@ -5222,6 +5258,9 @@ impl BrowserApp {
                 self.navigate_active_tab(url);
             }
             NavigationAction::SearchQuery { query, url } => {
+                if !self.is_private {
+                    self.record_recent_search(&query);
+                }
                 self.tabs.active_tab_mut().title = format!("{query} · Search");
                 self.tabs.active_tab_mut().history.begin_normal_navigation();
                 self.navigate_active_tab(url);
@@ -10287,6 +10326,21 @@ impl BrowserApp {
         {
             return;
         }
+        let is_automated_verify = self.bench_opts.verify_scroll_base_url.is_some()
+            || self.bench_opts.verify_history_base_url.is_some()
+            || self.bench_opts.verify_session_base_url.is_some()
+            || self.bench_opts.verify_phase8_base_url.is_some()
+            || self.bench_opts.verify_bookmarks_spec.is_some()
+            || self.bench_opts.verify_browsing_history_spec.is_some()
+            || self.bench_opts.verify_downloads_spec.is_some()
+            || self.bench_opts.verify_settings_spec.is_some()
+            || self.bench_opts.verify_phase13_ui_spec.is_some();
+        if self.tabs.tabs().len() == 1 && !is_automated_verify {
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
         let will_have_any_urls = self.any_tab_has_url_in_any_workspace_except(closing_id);
 
         if closing_active {
@@ -11688,6 +11742,9 @@ impl BrowserApp {
         if pt_in_rect(self.layout.new_tab_btn_rect, pt) {
             return HitTarget::NewTabButton;
         }
+        if pt_in_rect(self.layout.private_tab_btn_rect, pt) {
+            return HitTarget::NewPrivateTabButton;
+        }
         if pt_in_rect(self.layout.back_btn_rect, pt) {
             return HitTarget::BackButton;
         }
@@ -12851,6 +12908,7 @@ impl BrowserApp {
                     self.scroll_tab_strip_by(1);
                 }
                 HitTarget::NewTabButton => self.create_new_tab(),
+                HitTarget::NewPrivateTabButton => self.launch_private_window(),
                 HitTarget::BackButton if self.can_go_back => self.go_back(),
                 HitTarget::ForwardButton if self.can_go_forward => self.go_forward(),
                 HitTarget::ReloadButton => self.reload_active_tab(),
@@ -13173,6 +13231,7 @@ impl BrowserApp {
             HitTarget::Tab(_)
             | HitTarget::TabClose(_)
             | HitTarget::NewTabButton
+            | HitTarget::NewPrivateTabButton
             | HitTarget::ReloadButton
             | HitTarget::RestoreSessionButton
             | HitTarget::DismissSessionButton
@@ -13900,6 +13959,12 @@ impl BrowserApp {
                     self.update_bg_started = true;
                     self.start_manual_update_check();
                 }
+            }
+            TIMER_SEARCH_SUGGEST_DEBOUNCE => {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_SEARCH_SUGGEST_DEBOUNCE);
+                }
+                self.dispatch_live_search_suggestions();
             }
             TIMER_DNS_ENV_RETRY => {
                 unsafe {
@@ -18900,9 +18965,15 @@ impl BrowserApp {
             } else {
                 pal.text_secondary
             };
+            let display_title =
+                if self.is_private && tab.target_url().is_none() && tab.title == "New Tab" {
+                    "Private Tab"
+                } else {
+                    tab.title.as_str()
+                };
             draw_text_line(
                 hdc,
-                &tab.title,
+                display_title,
                 &mut title_rc,
                 font,
                 text_col,
@@ -19087,6 +19158,40 @@ impl BrowserApp {
             },
             self.icon_stroke_w(),
         );
+
+        // New Private window button beside (+)
+        if self.layout.private_tab_btn_rect.right > self.layout.private_tab_btn_rect.left {
+            let pb_hovered = self.hover_target == HitTarget::NewPrivateTabButton;
+            let pb_pressed = self.pressed_target == HitTarget::NewPrivateTabButton;
+            let pb_bg = if pb_pressed {
+                pal.bg_btn_pressed
+            } else if pb_hovered {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_tab_idle
+            };
+            draw_round_box(
+                hdc,
+                self.layout.private_tab_btn_rect,
+                self.layout.scale(6),
+                pb_bg,
+                if pb_hovered {
+                    pal.accent
+                } else {
+                    pal.border_subtle
+                },
+            );
+            draw_icon_private_mask(
+                hdc,
+                self.layout.private_tab_btn_rect,
+                if pb_hovered {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                },
+                self.icon_stroke_w(),
+            );
+        }
 
         // Unified window caption buttons (Minimize, Maximize/Restore, Close)
         if !self.is_fullscreen
@@ -23302,7 +23407,11 @@ impl BrowserApp {
             right: center_x + mark_sz / 2,
             bottom: mark_top + mark_sz,
         };
-        draw_kitbw_mark(hdc, mark_rc, pal);
+        if self.is_private {
+            draw_icon_private_mask(hdc, mark_rc, pal.accent, self.icon_stroke_w().max(2));
+        } else {
+            draw_kitbw_mark(hdc, mark_rc, pal);
+        }
 
         let mut hero_rc = RECT {
             left: self.layout.content_rect.left + self.layout.scale(24),
@@ -23312,12 +23421,34 @@ impl BrowserApp {
         };
         draw_text_line(
             hdc,
-            "KitBrowser",
+            if self.is_private {
+                "Private Tab"
+            } else {
+                "KitBrowser"
+            },
             &mut hero_rc,
             self.fonts.hero_font,
             pal.text_primary,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
+        if self.is_private {
+            let mut priv_sub_rc = RECT {
+                left: self.layout.content_rect.left + self.layout.scale(24),
+                top: hero_rc.bottom + self.layout.scale(2),
+                right: self.layout.content_rect.right - self.layout.scale(24),
+                bottom: self.layout.nt_search_pill_rect.top - self.layout.scale(4),
+            };
+            if priv_sub_rc.bottom > priv_sub_rc.top + self.layout.scale(14) {
+                draw_text_line(
+                    hdc,
+                    "History, cookies, and searches are not saved when this window closes.",
+                    &mut priv_sub_rc,
+                    self.fonts.small_font,
+                    pal.text_secondary,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
+        }
 
         // Centered prominent full-pill search field around native EDIT control
         let s_pill_h = self.layout.nt_search_pill_rect.bottom - self.layout.nt_search_pill_rect.top;
@@ -23905,8 +24036,15 @@ unsafe extern "system" fn edit_subclass_proc(
             } else if !app_ptr.is_null() {
                 let engine_name =
                     unsafe { (*app_ptr).settings.effective().search_engine.display_name() };
+                let is_priv = unsafe { (*app_ptr).is_private };
                 if data.control_id == ID_EDIT_NEWTAB_SEARCH {
-                    format!("Search with {engine_name} or type a URL…")
+                    if is_priv {
+                        format!("Search privately with {engine_name} or type a URL…")
+                    } else {
+                        format!("Search with {engine_name} or type a URL…")
+                    }
+                } else if is_priv {
+                    format!("Private search ({engine_name}) or enter an HTTP/HTTPS address…")
                 } else {
                     format!("Search {engine_name} or enter an HTTP/HTTPS address…")
                 }
@@ -26295,6 +26433,56 @@ fn draw_icon_close(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
     }
 }
 
+fn draw_icon_private_mask(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    let cx = rc.left + w / 2;
+    let cy = rc.top + h / 2;
+    let s = w.min(h);
+    let pen = unsafe { CreatePen(PS_SOLID, stroke_w.max(1), color) };
+    let null_brush = unsafe { GetStockObject(NULL_BRUSH) };
+    unsafe {
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_brush = SelectObject(hdc, null_brush);
+        // Hat brim
+        let brim_y = cy - s * 10 / 100;
+        let _ = MoveToEx(hdc, cx - s * 28 / 100, brim_y, None);
+        let _ = LineTo(hdc, cx + s * 28 / 100, brim_y);
+        // Hat crown
+        let crown_pts = [
+            POINT {
+                x: cx - s * 18 / 100,
+                y: brim_y,
+            },
+            POINT {
+                x: cx - s * 12 / 100,
+                y: cy - s * 26 / 100,
+            },
+            POINT {
+                x: cx + s * 12 / 100,
+                y: cy - s * 26 / 100,
+            },
+            POINT {
+                x: cx + s * 18 / 100,
+                y: brim_y,
+            },
+        ];
+        let _ = Polyline(hdc, &crown_pts);
+        // Left & right lenses + bridge
+        let r = (s * 11 / 100).max(2);
+        let ly = cy + s * 14 / 100;
+        let lx = cx - s * 15 / 100;
+        let rx = cx + s * 15 / 100;
+        let _ = Ellipse(hdc, lx - r, ly - r, lx + r, ly + r);
+        let _ = Ellipse(hdc, rx - r, ly - r, rx + r, ly + r);
+        let _ = MoveToEx(hdc, lx + r, ly, None);
+        let _ = LineTo(hdc, rx - r, ly);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
 fn draw_icon_plus(hdc: HDC, rc: RECT, color: COLORREF, stroke_w: i32) {
     let cx = ((rc.left + rc.right) as f32) * 0.5;
     let cy = ((rc.top + rc.bottom) as f32) * 0.5;
@@ -27213,6 +27401,8 @@ struct AddressSuggestion {
     title: String,
     url: String,
     is_bookmark: bool,
+    search_query: Option<String>,
+    is_search_past: bool,
 }
 
 fn strip_url_scheme_for_match(url_lower: &str) -> &str {
@@ -27292,6 +27482,8 @@ fn compute_address_suggestions(
                     title: title_display,
                     url: url_trimmed.to_string(),
                     is_bookmark: true,
+                    search_query: None,
+                    is_search_past: false,
                 },
             );
             order += 1;
@@ -27329,6 +27521,8 @@ fn compute_address_suggestions(
                     title: title_display,
                     url: url_trimmed.to_string(),
                     is_bookmark: false,
+                    search_query: None,
+                    is_search_past: false,
                 },
             );
             order += 1;
@@ -27359,6 +27553,119 @@ fn compute_address_suggestions(
     });
     ranked.truncate(MAX_ADDRESS_SUGGESTIONS);
     ranked.into_iter().map(|entry| entry.5).collect()
+}
+
+fn compute_address_suggestions_with_search(
+    query: &str,
+    bookmarks: &[crate::bookmarks::BookmarkEntry],
+    history: &[crate::browsing_history::BrowsingHistoryEntry],
+    recent_searches: &[String],
+    live_suggestions: &[String],
+    engine: SearchEngine,
+) -> Vec<AddressSuggestion> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let query_lower = trimmed.to_lowercase();
+    let looks_like_url = query_lower.contains("://")
+        || query_lower.contains('/')
+        || query_lower.starts_with("localhost")
+        || query_lower.starts_with("127.")
+        || query_lower.starts_with("kitbw:")
+        || query_lower.starts_with("about:");
+
+    let local_items = compute_address_suggestions(trimmed, bookmarks, history);
+    if looks_like_url {
+        return local_items;
+    }
+
+    let engine_name = engine.display_name();
+    let mut out: Vec<AddressSuggestion> = Vec::with_capacity(8);
+    let mut seen_queries: Vec<String> = Vec::new();
+
+    // 1. Direct search row at top (like "te - Google Search")
+    out.push(AddressSuggestion {
+        title: format!("{trimmed} — {engine_name} Arama"),
+        url: format!("{engine_name} ile ara"),
+        is_bookmark: false,
+        search_query: Some(trimmed.to_string()),
+        is_search_past: false,
+    });
+    seen_queries.push(query_lower.clone());
+
+    // 2. High-confidence URL prefix matches (score 0/1) right below direct search
+    let mut remaining_local = Vec::new();
+    for item in local_items {
+        let bare = strip_url_scheme_for_match(&item.url.to_lowercase()).to_string();
+        if (bare.starts_with(&query_lower) || item.url.to_lowercase().starts_with(&query_lower))
+            && out.len() < 3
+        {
+            out.push(item);
+        } else {
+            remaining_local.push(item);
+        }
+    }
+
+    // 3. Past searches (recent_searches + extracted from browsing_history)
+    let mut past_added = 0usize;
+    let mut past_candidates: Vec<String> = recent_searches.to_vec();
+    for hx in history {
+        if let Some(q) = crate::url::extract_search_query_from_url(&hx.url)
+            && !past_candidates.iter().any(|p| p.eq_ignore_ascii_case(&q))
+        {
+            past_candidates.push(q);
+        }
+    }
+    for pq in past_candidates {
+        if past_added >= 2 || out.len() >= 7 {
+            break;
+        }
+        let pl = pq.to_lowercase();
+        if (pl.starts_with(&query_lower) || pl.contains(&query_lower))
+            && !seen_queries.iter().any(|s| s == &pl)
+        {
+            seen_queries.push(pl);
+            out.push(AddressSuggestion {
+                title: pq.clone(),
+                url: "Önceki arama".to_string(),
+                is_bookmark: false,
+                search_query: Some(pq),
+                is_search_past: true,
+            });
+            past_added += 1;
+        }
+    }
+
+    // 4. Live popular search suggestions
+    let mut live_added = 0usize;
+    for lq in live_suggestions {
+        if live_added >= 3 || out.len() >= 7 {
+            break;
+        }
+        let ll = lq.to_lowercase();
+        if !seen_queries.iter().any(|s| s == &ll) {
+            seen_queries.push(ll);
+            out.push(AddressSuggestion {
+                title: lq.clone(),
+                url: "Önerilen".to_string(),
+                is_bookmark: false,
+                search_query: Some(lq.clone()),
+                is_search_past: false,
+            });
+            live_added += 1;
+        }
+    }
+
+    // 5. Fill remaining slots with matching bookmarks/history URLs
+    for item in remaining_local {
+        if out.len() >= 7 {
+            break;
+        }
+        out.push(item);
+    }
+
+    out
 }
 
 impl BrowserApp {
@@ -27408,6 +27715,87 @@ impl BrowserApp {
         true
     }
 
+    fn record_recent_search(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_searches
+            .retain(|q| !q.eq_ignore_ascii_case(trimmed));
+        self.recent_searches.insert(0, trimmed.to_string());
+        if self.recent_searches.len() > 64 {
+            self.recent_searches.truncate(64);
+        }
+    }
+
+    fn dispatch_live_search_suggestions(&mut self) {
+        let query = self.search_suggest_pending_query.trim().to_string();
+        if !crate::url::should_fetch_live_search_suggestions(&query, self.is_private) {
+            return;
+        }
+        if self.search_suggest_live_query.eq_ignore_ascii_case(&query) {
+            return;
+        }
+        self.search_suggest_seq = self.search_suggest_seq.wrapping_add(1);
+        let seq = self.search_suggest_seq;
+        let engine = self.settings.effective().search_engine;
+        let url = crate::url::build_search_suggest_url(&query, engine);
+        let slot = std::sync::Arc::clone(&self.search_suggest_result);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let items = match crate::updater::fetch_url_via_winhttp(&url) {
+                Ok(body) => crate::url::parse_opensearch_suggestions(&body, 5),
+                Err(_) => Vec::new(),
+            };
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((seq, query, items));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut _)),
+                    WM_APP_SEARCH_SUGGESTIONS_READY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn on_live_search_suggestions_ready(&mut self) {
+        let payload = self
+            .search_suggest_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((seq, query, items)) = payload else {
+            return;
+        };
+        if seq != self.search_suggest_seq {
+            return;
+        }
+        self.search_suggest_live_query = query.clone();
+        self.search_suggest_live_items = items;
+        if self.addr_suggest_selected.is_some()
+            || !self
+                .addr_suggest_typed_query
+                .trim()
+                .eq_ignore_ascii_case(&query)
+            || !self.is_address_suggestions_open()
+        {
+            return;
+        }
+        let engine = self.settings.effective().search_engine;
+        self.addr_suggest_items = compute_address_suggestions_with_search(
+            &self.addr_suggest_typed_query,
+            self.bookmarks.entries(),
+            self.browsing_history.entries(),
+            &self.recent_searches,
+            &self.search_suggest_live_items,
+            engine,
+        );
+        self.show_and_position_address_suggestions();
+    }
+
     pub fn update_address_suggestions_for_query(&mut self, query: &str) {
         if query.trim().is_empty() {
             self.hide_address_suggestions();
@@ -27415,10 +27803,23 @@ impl BrowserApp {
         }
         self.ensure_bookmarks_loaded();
         self.ensure_browsing_history_loaded();
-        let items = compute_address_suggestions(
+        let trimmed = query.trim().to_string();
+        let live_items: &[String] = if self
+            .search_suggest_live_query
+            .eq_ignore_ascii_case(&trimmed)
+        {
+            &self.search_suggest_live_items
+        } else {
+            &[]
+        };
+        let engine = self.settings.effective().search_engine;
+        let items = compute_address_suggestions_with_search(
             query,
             self.bookmarks.entries(),
             self.browsing_history.entries(),
+            &self.recent_searches,
+            live_items,
+            engine,
         );
         self.addr_suggest_typed_query = query.to_string();
         self.addr_suggest_selected = None;
@@ -27430,6 +27831,16 @@ impl BrowserApp {
         }
         self.addr_suggest_items = items;
         self.show_and_position_address_suggestions();
+        if crate::url::should_fetch_live_search_suggestions(&trimmed, self.is_private)
+            && !self
+                .search_suggest_live_query
+                .eq_ignore_ascii_case(&trimmed)
+        {
+            self.search_suggest_pending_query = trimmed;
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_SEARCH_SUGGEST_DEBOUNCE, 120, None);
+            }
+        }
     }
 
     fn show_and_position_address_suggestions(&mut self) {
@@ -27506,7 +27917,12 @@ impl BrowserApp {
         };
         self.addr_suggest_selected = next;
         let preview_text = match next {
-            Some(idx) => self.addr_suggest_items[idx].url.clone(),
+            Some(idx) => {
+                let item = &self.addr_suggest_items[idx];
+                item.search_query
+                    .clone()
+                    .unwrap_or_else(|| item.url.clone())
+            }
             None => self.addr_suggest_typed_query.clone(),
         };
         self.addr_suggest_last_preview = Some(preview_text.clone());
@@ -27542,6 +27958,21 @@ impl BrowserApp {
         };
         self.hide_address_suggestions();
         self.addr_suggest_items.clear();
+        if let Some(search_q) = item.search_query {
+            self.suppress_edit_change = true;
+            set_window_text_str(self.address_edit, &search_q);
+            self.suppress_edit_change = false;
+            self.tabs.active_tab_mut().address_draft = search_q.clone();
+            self.telemetry.log_event(
+                "address_suggestion_selected",
+                &format!(
+                    "\"index\":{idx},\"is_search\":true,\"is_past\":{}",
+                    item.is_search_past
+                ),
+            );
+            self.submit_input(&search_q, false);
+            return true;
+        }
         self.suppress_edit_change = true;
         set_window_text_str(self.address_edit, &item.url);
         self.suppress_edit_change = false;
@@ -27667,6 +28098,8 @@ impl BrowserApp {
                 let icon_stroke = self.icon_stroke_w();
                 if item.is_bookmark {
                     draw_icon_bookmark_ribbon(hdc, glyph_rc, glyph_col, icon_stroke);
+                } else if item.search_query.is_some() && !item.is_search_past {
+                    draw_icon_search(hdc, glyph_rc, glyph_col, icon_stroke);
                 } else {
                     draw_icon_history(hdc, glyph_rc, glyph_col, icon_stroke);
                 }
@@ -31405,5 +31838,31 @@ mod tests {
         assert!(!clean.contains('`'));
         assert!(clean.contains("KitBrowser v1.4.4"));
         assert!(clean.contains("Report an issue"));
+    }
+
+    #[test]
+    fn address_suggestions_include_direct_past_and_live_search() {
+        let recent = vec!["teknofest 2026".to_string()];
+        let live = vec!["technopat".to_string(), "temp mail".to_string()];
+        let items = compute_address_suggestions_with_search(
+            "te",
+            &[],
+            &[],
+            &recent,
+            &live,
+            SearchEngine::Google,
+        );
+        assert!(items.len() >= 4);
+        assert_eq!(items[0].search_query.as_deref(), Some("te"));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.is_search_past && i.title == "teknofest 2026")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| !i.is_search_past && i.title == "technopat")
+        );
     }
 }

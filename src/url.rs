@@ -162,6 +162,150 @@ pub fn fallback_title_for_url(url: &str) -> String {
     }
 }
 
+pub fn should_fetch_live_search_suggestions(query: &str, is_private: bool) -> bool {
+    if is_private {
+        return false;
+    }
+    let trimmed = query.trim();
+    if trimmed.chars().count() < 2 {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("://")
+        || lower.contains('/')
+        || lower.contains('\\')
+        || lower.contains('@')
+        || lower.starts_with("localhost")
+        || lower.starts_with("127.")
+        || lower.starts_with("[::1]")
+        || lower.starts_with("kitbw:")
+        || lower.starts_with("about:")
+    {
+        return false;
+    }
+    true
+}
+
+pub fn build_search_suggest_url(query: &str, engine: SearchEngine) -> String {
+    let encoded = encode_query_component(query.trim());
+    match engine {
+        SearchEngine::Google => {
+            format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded}")
+        }
+        SearchEngine::DuckDuckGo => format!("https://duckduckgo.com/ac/?q={encoded}&type=list"),
+        SearchEngine::Bing => format!("https://api.bing.com/osjson.aspx?query={encoded}"),
+    }
+}
+
+pub fn decode_query_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn extract_search_query_from_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let is_search_host = lower.contains("google.")
+        || lower.contains("duckduckgo.com")
+        || lower.contains("bing.com")
+        || lower.contains("search.brave.com")
+        || lower.contains("ecosia.org");
+    if !is_search_host {
+        return None;
+    }
+    let (_, query_part) = url.split_once('?')?;
+    let query_part = query_part.split('#').next().unwrap_or(query_part);
+    for pair in query_part.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("q")
+        {
+            let decoded = decode_query_component(v).trim().to_string();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_opensearch_suggestions(body: &str, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(first_arr) = body.find('[') else {
+        return out;
+    };
+    let rest = &body[first_arr + 1..];
+    let Some(second_arr) = rest.find('[') else {
+        return out;
+    };
+    let mut chars = rest[second_arr + 1..].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ']' {
+            break;
+        }
+        if ch == '"' {
+            let mut item = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        match esc {
+                            '"' => item.push('"'),
+                            '\\' => item.push('\\'),
+                            '/' => item.push('/'),
+                            'n' => item.push(' '),
+                            't' => item.push(' '),
+                            'u' => {
+                                let mut hex = String::new();
+                                for _ in 0..4 {
+                                    if let Some(hc) = chars.next() {
+                                        hex.push(hc);
+                                    }
+                                }
+                                if let Ok(code) = u32::from_str_radix(&hex, 16)
+                                    && let Some(uc) = char::from_u32(code)
+                                {
+                                    item.push(uc);
+                                }
+                            }
+                            other => item.push(other),
+                        }
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    item.push(c);
+                }
+            }
+            let clean = item.trim().to_string();
+            if !clean.is_empty() && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&clean)) {
+                out.push(clean);
+                if out.len() >= max {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +444,55 @@ mod tests {
                 &engines
             ),
             NavigationAction::NavigateUrl("https://yt.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn test_search_suggest_privacy_urls_and_opensearch_parser() {
+        assert!(should_fetch_live_search_suggestions("te", false));
+        assert!(!should_fetch_live_search_suggestions("t", false));
+        assert!(!should_fetch_live_search_suggestions("te", true));
+        assert!(!should_fetch_live_search_suggestions(
+            "https://example.com",
+            false
+        ));
+        assert!(!should_fetch_live_search_suggestions(
+            "127.0.0.1:8080",
+            false
+        ));
+        assert!(!should_fetch_live_search_suggestions("user@host", false));
+
+        assert_eq!(
+            build_search_suggest_url("te st", SearchEngine::Google),
+            "https://suggestqueries.google.com/complete/search?client=firefox&q=te+st"
+        );
+        assert_eq!(
+            build_search_suggest_url("rust", SearchEngine::DuckDuckGo),
+            "https://duckduckgo.com/ac/?q=rust&type=list"
+        );
+        assert_eq!(
+            build_search_suggest_url("rust", SearchEngine::Bing),
+            "https://api.bing.com/osjson.aspx?query=rust"
+        );
+
+        let body = r#"["te",["technopat","temp mail","tesco \"uk\"","te\\st"]]"#;
+        let parsed = parse_opensearch_suggestions(body, 6);
+        assert_eq!(
+            parsed,
+            vec!["technopat", "temp mail", "tesco \"uk\"", "te\\st"]
+        );
+
+        assert_eq!(
+            extract_search_query_from_url("https://www.google.com/search?q=temp+mail&oq=temp"),
+            Some("temp mail".to_string())
+        );
+        assert_eq!(
+            extract_search_query_from_url("https://duckduckgo.com/?q=kitbrowser%20win32"),
+            Some("kitbrowser win32".to_string())
+        );
+        assert_eq!(
+            extract_search_query_from_url("https://github.com/luqisdev/KitBrowser"),
+            None
         );
     }
 }

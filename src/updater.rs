@@ -566,7 +566,7 @@ pub fn post_json_to_endpoint(endpoint_url: &str, json_body: &str) -> Result<u16,
     }
 }
 
-fn fetch_url_via_winhttp(url: &str) -> Result<String, String> {
+pub(crate) fn fetch_url_via_winhttp(url: &str) -> Result<String, String> {
     let (is_https, host, port, path_part) = parse_winhttp_url(url)?;
 
     #[link(name = "winhttp")]
