@@ -27844,7 +27844,7 @@ impl BrowserApp {
                 WS_EX_TOOLWINDOW,
                 LIBRARY_PANEL_POPUP_CLASS,
                 w!(""),
-                WS_POPUP,
+                WS_POPUP | WS_CLIPCHILDREN,
                 0,
                 0,
                 100,
@@ -28946,7 +28946,7 @@ impl BrowserApp {
                     WS_EX_TOOLWINDOW,
                     REPORT_ISSUE_WINDOW_CLASS,
                     w!("Report an issue — KitBrowser"),
-                    WS_POPUP | WS_BORDER,
+                    WS_POPUP | WS_BORDER | WS_CLIPCHILDREN,
                     dlg_x.max(20),
                     dlg_y.max(20),
                     dlg_w,
@@ -29708,6 +29708,12 @@ unsafe extern "system" fn report_issue_wnd_proc(
                     }
                     return LRESULT(0);
                 }
+                if code == 0x0100 || code == 0x0200 {
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    return LRESULT(0);
+                }
             }
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
@@ -29718,7 +29724,34 @@ unsafe extern "system" fn report_issue_wnd_proc(
                 let mut rc = RECT::default();
                 unsafe {
                     let _ = GetClientRect(hwnd, &mut rc);
-                    (*app_ptr).paint_report_issue_window(hdc, rc);
+                    let w = (rc.right - rc.left).max(1);
+                    let h = (rc.bottom - rc.top).max(1);
+                    let mem_dc = CreateCompatibleDC(Some(hdc));
+                    let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+                    if !mem_dc.is_invalid() && !mem_bmp.is_invalid() {
+                        let old = SelectObject(mem_dc, HGDIOBJ(mem_bmp.0));
+                        (*app_ptr).paint_report_issue_window(mem_dc, rc);
+                        let _ = windows::Win32::Graphics::Gdi::BitBlt(
+                            hdc,
+                            0,
+                            0,
+                            w,
+                            h,
+                            Some(mem_dc),
+                            0,
+                            0,
+                            windows::Win32::Graphics::Gdi::SRCCOPY,
+                        );
+                        SelectObject(mem_dc, old);
+                    } else {
+                        (*app_ptr).paint_report_issue_window(hdc, rc);
+                    }
+                    if !mem_bmp.is_invalid() {
+                        let _ = DeleteObject(HGDIOBJ(mem_bmp.0));
+                    }
+                    if !mem_dc.is_invalid() {
+                        let _ = DeleteDC(mem_dc);
+                    }
                 }
             }
             unsafe {
@@ -29729,6 +29762,15 @@ unsafe extern "system" fn report_issue_wnd_proc(
         WM_MOUSEMOVE => {
             if !app_ptr.is_null() {
                 let app = unsafe { &mut *app_ptr };
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
                 let pt = POINT {
                     x: (lparam.0 & 0xFFFF) as i16 as i32,
                     y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
@@ -29746,6 +29788,18 @@ unsafe extern "system" fn report_issue_wnd_proc(
                 };
                 if hov != app.report_hover_btn {
                     app.report_hover_btn = hov;
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        0x02A3 => {
+            if !app_ptr.is_null() {
+                let app = unsafe { &mut *app_ptr };
+                if app.report_hover_btn != 0 {
+                    app.report_hover_btn = 0;
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
