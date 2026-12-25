@@ -1430,6 +1430,35 @@ impl TabManager {
         Some(new_pinned)
     }
 
+    pub fn reorder_tab(&mut self, id: TabId, target_index: usize) -> bool {
+        let Some(cur_idx) = self.index_of_id(id) else {
+            return false;
+        };
+        let is_pinned = self.tabs[cur_idx].is_pinned;
+        let pinned_count = self.tabs.iter().filter(|t| t.is_pinned).count();
+        let clamped = if is_pinned {
+            if pinned_count <= 1 {
+                return false;
+            }
+            target_index.min(pinned_count - 1)
+        } else {
+            if self.tabs.len() <= pinned_count + 1 {
+                return false;
+            }
+            target_index.clamp(pinned_count, self.tabs.len() - 1)
+        };
+        if clamped == cur_idx {
+            return false;
+        }
+        let active_id = self.active_tab_id();
+        let tab = self.tabs.remove(cur_idx);
+        self.tabs.insert(clamped, tab);
+        if let Some(new_active) = self.tabs.iter().position(|t| t.id == active_id) {
+            self.active_index = new_active;
+        }
+        true
+    }
+
     pub fn duplicate_tab(&mut self, id: TabId) -> Option<(TabId, usize)> {
         let src_idx = self.index_of_id(id)?;
         let src = self.tabs[src_idx].clone();
@@ -1640,6 +1669,12 @@ mod tests {
         let (_id5, _) = mgr.add_blank_tab(true);
         assert_eq!(mgr.close_tabs_to_right(id4), 1);
         assert!(mgr.index_of_id(id4).is_some());
+
+        // Reorder respects pinned boundary
+        let (id6, _) = mgr.add_blank_tab(true);
+        assert!(mgr.reorder_tab(id6, 0));
+        // Cannot move unpinned id6 ahead of pinned id2 (index 0)
+        assert_eq!(mgr.index_of_id(id6), Some(1));
     }
 
     #[test]

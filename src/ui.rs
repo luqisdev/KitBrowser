@@ -147,7 +147,7 @@ const ANIM_SETTINGS_CONTENT_MS: f32 = 200.0;
 const ANIM_CONTROL_HOVER_MS: f32 = 120.0;
 
 const SETTINGS_FOCUS_ITEM_COUNT: usize = 6;
-const BROWSER_MENU_ITEM_COUNT: usize = 6;
+const BROWSER_MENU_ITEM_COUNT: usize = 9;
 
 const SESSION_SAVE_DEBOUNCE_MS: u32 = 350;
 const BROWSING_HISTORY_SAVE_DEBOUNCE_MS: u32 = 450;
@@ -313,6 +313,7 @@ enum HitTarget {
     BookmarkEditorSaveButton,
     BookmarkEditorRemoveButton,
     BookmarkEditorCancelButton,
+    SplitCloseButton,
     BookmarksPanelSearchPill,
     BookmarksPanelAddCurrentButton,
     BookmarksPanelImportHtmlButton,
@@ -494,6 +495,9 @@ struct LayoutMetrics {
     history_panel_rect: RECT,
     downloads_panel_rect: RECT,
     settings_panel_rect: RECT,
+    split_header_rect: RECT,
+    split_content_rect: RECT,
+    split_close_btn_rect: RECT,
     memory_panel_rect: RECT,
     memory_panel_close_rect: RECT,
     memory_panel_row_rects: Vec<(TabId, RECT, RECT)>,
@@ -918,6 +922,10 @@ pub struct BrowserApp {
     tab_hover_class_registered: bool,
     tab_hover_candidate_id: Option<TabId>,
     tab_hover_shown_id: Option<TabId>,
+    tab_drag: Option<(TabId, i32, bool)>,
+    split_view_active: bool,
+    split_view_url: String,
+    split_view_title: String,
     pub telemetry: TelemetryLogger,
     pub bench_opts: BenchOptions,
     verify_step: usize,
@@ -1447,6 +1455,10 @@ impl BrowserApp {
             tab_hover_class_registered: false,
             tab_hover_candidate_id: None,
             tab_hover_shown_id: None,
+            tab_drag: None,
+            split_view_active: false,
+            split_view_url: String::new(),
+            split_view_title: String::new(),
             telemetry,
             bench_opts,
             verify_step: 0,
@@ -5015,8 +5027,50 @@ impl BrowserApp {
             && !active_tab.is_settings_tab()
             && !active_tab.is_parked
             && !matches!(active_tab.visual_state, TabVisualState::Error(_));
+        if self.split_view_active
+            && (self.layout.content_rect.right - self.layout.content_rect.left)
+                >= self.layout.scale(520)
+        {
+            let full = self.layout.content_rect;
+            let mid = full.left + (full.right - full.left) / 2;
+            let gap = self.layout.scale(4);
+            self.layout.content_rect.right = mid - gap / 2;
+            let hdr_h = self.layout.scale(30);
+            self.layout.split_header_rect = RECT {
+                left: mid + gap / 2,
+                top: full.top,
+                right: full.right,
+                bottom: full.top + hdr_h,
+            };
+            self.layout.split_content_rect = RECT {
+                left: mid + gap / 2,
+                top: full.top + hdr_h,
+                right: full.right,
+                bottom: full.bottom,
+            };
+            let btn_sz = self.layout.scale(22);
+            self.layout.split_close_btn_rect = RECT {
+                left: full.right - btn_sz - self.layout.scale(6),
+                top: full.top + (hdr_h - btn_sz) / 2,
+                right: full.right - self.layout.scale(6),
+                bottom: full.top + (hdr_h + btn_sz) / 2,
+            };
+        } else {
+            self.layout.split_header_rect = RECT::default();
+            self.layout.split_content_rect = RECT::default();
+            self.layout.split_close_btn_rect = RECT::default();
+        }
         self.webview_host
             .resize_with_visibility(self.layout.content_rect, show_live_wv2);
+        let show_split_wv2 = self.split_view_active
+            && self.layout.split_content_rect.right > self.layout.split_content_rect.left
+            && !self.settings_panel_open
+            && !self.bookmarks_panel_open
+            && !self.history_panel_open
+            && !self.downloads_panel_open
+            && !self.memory_panel_open;
+        self.webview_host
+            .set_split_bounds(self.layout.split_content_rect, show_split_wv2);
         self.sync_library_panel_popup();
     }
 
@@ -8160,9 +8214,75 @@ impl BrowserApp {
             3 => self.open_settings_panel(),
             4 => self.open_memory_panel(),
             5 => self.toggle_help_submenu(),
+            6 => self.toggle_reader_mode(),
+            7 => self.capture_screenshot(),
+            8 => self.toggle_split_view(None),
             _ => return false,
         }
         true
+    }
+
+    pub fn toggle_reader_mode(&mut self) {
+        self.close_browser_menu();
+        let _ = self.webview_host.toggle_active_reader_mode();
+    }
+
+    pub fn capture_screenshot(&mut self) {
+        self.close_browser_menu();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let path = crate::downloads::resolve_default_downloads_dir(
+            None,
+            &self._profile_guard.user_data_folder,
+        )
+        .join(format!("KitBrowser-Screenshot-{ts}.png"));
+        let sink = self.event_sink();
+        let _ = self.webview_host.capture_active_screenshot(path, sink);
+    }
+
+    pub fn toggle_split_view(&mut self, url_override: Option<String>) {
+        self.close_browser_menu();
+        if self.split_view_active && url_override.is_none() {
+            self.close_split_view();
+            return;
+        }
+        let target_url = url_override
+            .or_else(|| {
+                self.tabs
+                    .active_tab()
+                    .copyable_http_url()
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "https://example.com/".to_string());
+        self.split_view_url = target_url.clone();
+        self.split_view_title = target_url.clone();
+        self.split_view_active = true;
+        self.recompute_layout();
+        let sink = self.event_sink();
+        if let Err(err) = self
+            .webview_host
+            .open_split_view(self.hwnd, target_url, sink)
+        {
+            self.split_view_active = false;
+            self.split_view_title = err;
+            self.recompute_layout();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn close_split_view(&mut self) {
+        self.split_view_active = false;
+        self.split_view_url.clear();
+        self.split_view_title.clear();
+        self.webview_host.close_split_view();
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 
     /// Restores keyboard focus to a sensible visible interactive control whenever the browser menu,
@@ -11771,6 +11891,67 @@ impl BrowserApp {
                         can_resume,
                     );
                 }
+                WebViewEvent::ScreenshotSaved { path, ok, error } => {
+                    if ok {
+                        self.telemetry.log_event(
+                            "screenshot_saved",
+                            &format!(
+                                "\"path\":\"{}\"",
+                                path.to_string_lossy()
+                                    .replace('\\', "\\\\")
+                                    .replace('"', "\\\"")
+                            ),
+                        );
+                        let _ = crate::downloads::show_completed_file_in_folder(&path, false);
+                    } else if let Some(err) = error {
+                        self.telemetry.log_event(
+                            "screenshot_failed",
+                            &format!("\"error\":\"{}\"", err.replace('"', "\\\"")),
+                        );
+                    }
+                }
+                WebViewEvent::SplitControllerCreated { result } => {
+                    if !self.split_view_active {
+                        if let Ok(ctrl) = result {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                        }
+                        continue;
+                    }
+                    match result {
+                        Ok(ctrl) => {
+                            let sink = self.event_sink();
+                            if self
+                                .webview_host
+                                .attach_split_controller(self.layout.split_content_rect, ctrl, sink)
+                                .is_err()
+                            {
+                                self.close_split_view();
+                            }
+                        }
+                        Err(_) => {
+                            self.close_split_view();
+                        }
+                    }
+                }
+                WebViewEvent::SplitStateChanged { uri, title } => {
+                    if self.split_view_active {
+                        if !uri.is_empty() {
+                            self.split_view_url = uri;
+                        }
+                        if !title.is_empty() {
+                            self.split_view_title = title;
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(
+                                Some(self.hwnd),
+                                Some(&self.layout.split_header_rect),
+                                false,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -12111,6 +12292,12 @@ impl BrowserApp {
         if pt_in_rect(self.layout.reload_btn_rect, pt) {
             return HitTarget::ReloadButton;
         }
+        if self.split_view_active
+            && self.layout.split_close_btn_rect.right > self.layout.split_close_btn_rect.left
+            && pt_in_rect(self.layout.split_close_btn_rect, pt)
+        {
+            return HitTarget::SplitCloseButton;
+        }
         if self.layout.zoom_badge_rect.right > self.layout.zoom_badge_rect.left
             && pt_in_rect(self.layout.zoom_badge_rect, pt)
         {
@@ -12133,6 +12320,12 @@ impl BrowserApp {
         }
         if pt_in_rect(self.layout.address_site_info_rect, pt) {
             return HitTarget::AddressSiteInfoButton;
+        }
+        if self.split_view_active
+            && self.layout.split_close_btn_rect.right > self.layout.split_close_btn_rect.left
+            && pt_in_rect(self.layout.split_close_btn_rect, pt)
+        {
+            return HitTarget::SplitCloseButton;
         }
         if pt_in_rect(self.layout.address_pill_rect, pt) {
             return HitTarget::AddressPill;
@@ -12498,6 +12691,53 @@ impl BrowserApp {
             self.tracking_mouse = true;
         }
 
+        if let Some((drag_id, start_x, mut started)) = self.tab_drag {
+            if !started && (pt.x - start_x).abs() >= self.layout.scale(6) {
+                started = true;
+                self.tab_drag = Some((drag_id, start_x, true));
+            }
+            if started {
+                if let Some(cur_pos) = self
+                    .layout
+                    .tab_rects
+                    .iter()
+                    .position(|v| v.tab_id == drag_id)
+                {
+                    if cur_pos > 0 {
+                        let prev_vis = self.layout.tab_rects[cur_pos - 1];
+                        let prev_mid = (prev_vis.tab_rect.left + prev_vis.tab_rect.right) / 2;
+                        if pt.x < prev_mid && self.tabs.reorder_tab(drag_id, prev_vis.tab_index) {
+                            self.recompute_layout();
+                            unsafe {
+                                let _ = InvalidateRect(
+                                    Some(self.hwnd),
+                                    Some(&self.layout.tab_strip_rect),
+                                    false,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    if cur_pos + 1 < self.layout.tab_rects.len() {
+                        let next_vis = self.layout.tab_rects[cur_pos + 1];
+                        let next_mid = (next_vis.tab_rect.left + next_vis.tab_rect.right) / 2;
+                        if pt.x > next_mid && self.tabs.reorder_tab(drag_id, next_vis.tab_index) {
+                            self.recompute_layout();
+                            unsafe {
+                                let _ = InvalidateRect(
+                                    Some(self.hwnd),
+                                    Some(&self.layout.tab_strip_rect),
+                                    false,
+                                );
+                            }
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
         let target = self.hit_test(pt);
         if target != self.hover_target {
             let prev = self.hover_target;
@@ -12534,6 +12774,11 @@ impl BrowserApp {
         self.hide_tab_hover_card();
         let target = self.hit_test(pt);
         self.pressed_target = target;
+        if let HitTarget::Tab(tab_id) = target {
+            self.tab_drag = Some((tab_id, pt.x, false));
+        } else {
+            self.tab_drag = None;
+        }
         if let Some(slot) = hit_target_anim_slot(target) {
             self.trigger_control_press(slot, true);
         }
@@ -12759,6 +13004,13 @@ impl BrowserApp {
                 open_priv_flags,
                 14,
                 PCWSTR(open_priv_label.as_ptr()),
+            );
+            let split_label = pwstr_from_str("Open in split view");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                open_priv_flags,
+                15,
+                PCWSTR(split_label.as_ptr()),
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
                 hmenu,
@@ -13005,6 +13257,11 @@ impl BrowserApp {
                             .spawn();
                     }
                 }
+                15 => {
+                    if let Some(ref url) = copyable_url {
+                        self.toggle_split_view(Some(url.clone()));
+                    }
+                }
                 other => {
                     let id_usize = other as usize;
                     if let Some(&(_, target_gid)) =
@@ -13224,6 +13481,16 @@ impl BrowserApp {
     }
 
     fn on_lbutton_up(&mut self, pt: POINT) {
+        let was_tab_drag = self.tab_drag.take().is_some_and(|(_, _, started)| started);
+        if was_tab_drag {
+            self.pressed_target = HitTarget::None;
+            unsafe {
+                let _ = ReleaseCapture();
+                let _ = InvalidateRect(Some(self.hwnd), Some(&self.layout.tab_strip_rect), false);
+            }
+            self.schedule_session_save();
+            return;
+        }
         unsafe {
             let _ = ReleaseCapture();
         }
@@ -13373,6 +13640,9 @@ impl BrowserApp {
                 }
                 HitTarget::ZoomBadgeButton => {
                     self.adjust_active_site_zoom(0.0, true);
+                }
+                HitTarget::SplitCloseButton => {
+                    self.close_split_view();
                 }
                 HitTarget::AddressPill => unsafe {
                     let _ = SetFocus(Some(self.address_edit));
@@ -13702,6 +13972,7 @@ impl BrowserApp {
             | HitTarget::NewPrivateTabButton
             | HitTarget::ReloadButton
             | HitTarget::ZoomBadgeButton
+            | HitTarget::SplitCloseButton
             | HitTarget::RestoreSessionButton
             | HitTarget::DismissSessionButton
             | HitTarget::OpenParkedTabButton
@@ -13838,6 +14109,14 @@ impl BrowserApp {
             }
             if vk == b'R' as u16 && self.pending_session_offer.is_some() {
                 self.restore_offered_session();
+                return true;
+            }
+            if vk == b'R' as u16 {
+                self.toggle_reader_mode();
+                return true;
+            }
+            if vk == b'V' as u16 {
+                self.toggle_split_view(None);
                 return true;
             }
             if vk == b'D' as u16 && self.pending_session_offer.is_some() {
@@ -13988,6 +14267,10 @@ impl BrowserApp {
             return true;
         }
         if ctrl_down && shift_down {
+            if vk == b'S' as u16 || vk == VK_S.0 {
+                self.capture_screenshot();
+                return true;
+            }
             if vk == b'A' as u16 {
                 self.open_tab_search();
                 return true;
@@ -18881,6 +19164,56 @@ impl BrowserApp {
         }
         if self.bookmark_editor_open {
             self.paint_bookmark_editor(mem_dc);
+        }
+        if self.split_view_active
+            && self.layout.split_header_rect.right > self.layout.split_header_rect.left
+        {
+            let pal = self.palette();
+            let sh = self.layout.split_header_rect;
+            fill_solid_rect(mem_dc, sh, pal.bg_nav_bar);
+            let sc = self.layout.split_close_btn_rect;
+            let lbl = if self.split_view_title.is_empty() {
+                self.split_view_url.as_str()
+            } else {
+                self.split_view_title.as_str()
+            };
+            let mut tr = RECT {
+                left: sh.left + self.layout.scale(10),
+                top: sh.top,
+                right: (sc.left - self.layout.scale(6)).max(sh.left + 20),
+                bottom: sh.bottom,
+            };
+            draw_text_line(
+                mem_dc,
+                lbl,
+                &mut tr,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let close_hov = self.hover_target == HitTarget::SplitCloseButton;
+            if close_hov {
+                draw_round_box(
+                    mem_dc,
+                    sc,
+                    self.layout.scale(5),
+                    pal.bg_btn_hover,
+                    pal.border_subtle,
+                );
+            }
+            let mut x_rc = sc;
+            draw_text_line(
+                mem_dc,
+                "×",
+                &mut x_rc,
+                self.fonts.ui_font,
+                if close_hov {
+                    pal.text_primary
+                } else {
+                    pal.text_secondary
+                },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
         }
 
         let active_id = self.tabs.active_tab_id();
@@ -25670,6 +26003,7 @@ impl BrowserApp {
             *g = init_state;
         }
         let slot = std::sync::Arc::clone(&self.update_download_slot);
+        let is_installed = self.update_is_installed_copy;
         let updates_dir = self._profile_guard.user_data_folder.join("updates");
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -25687,9 +26021,10 @@ impl BrowserApp {
                 &latest_version,
                 allow_loopback,
             ) {
-                Ok(manifest) => match crate::updater::download_verified_installer_blocking(
+                Ok(manifest) => match crate::updater::download_verified_update_package_blocking(
                     &manifest,
                     &updates_dir,
+                    is_installed,
                     &slot,
                 ) {
                     Ok(installer_path) => crate::updater::UpdateDownloadState::ReadyToInstall {
@@ -31526,6 +31861,9 @@ impl BrowserApp {
             ("Settings", "Ctrl+,"),
             ("Tab & Memory", "Ctrl+Shift+M"),
             ("Help", "›"),
+            ("Reader Mode", "Alt+R"),
+            ("Capture Screenshot", "Ctrl+Shift+S"),
+            ("Split View", "Alt+V"),
         ];
 
         for (idx, (label, shortcut)) in items.iter().enumerate() {
@@ -31571,7 +31909,10 @@ impl BrowserApp {
                 2 => draw_icon_download(hdc, icon_rc, icon_col, icon_stroke),
                 3 => draw_icon_settings(hdc, icon_rc, icon_col, icon_stroke),
                 4 => draw_icon_search(hdc, icon_rc, icon_col, icon_stroke),
-                _ => draw_icon_help(hdc, icon_rc, icon_col, icon_stroke),
+                5 => draw_icon_help(hdc, icon_rc, icon_col, icon_stroke),
+                6 => draw_icon_info(hdc, icon_rc, icon_col, icon_stroke),
+                7 => draw_icon_star(hdc, icon_rc, icon_col, icon_stroke, false),
+                _ => draw_icon_tabs_rail(hdc, icon_rc, icon_col, icon_stroke),
             }
 
             let sc_w = mul_div(78, dpi, 96);
@@ -32718,7 +33059,6 @@ fn cleanup_stale_temp_and_updates(user_data_folder: &std::path::Path) {
         for entry in entries.flatten() {
             if let Ok(meta) = entry.metadata()
                 && meta.is_file()
-                && is_old(&meta)
             {
                 let _ = std::fs::remove_file(entry.path());
             }

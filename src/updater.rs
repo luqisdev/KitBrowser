@@ -49,6 +49,9 @@ pub struct SignedUpdateManifest {
     pub installer_url: String,
     pub installer_sha256: String,
     pub signature_hex: String,
+    pub portable_name: Option<String>,
+    pub portable_url: Option<String>,
+    pub portable_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -969,6 +972,18 @@ pub fn canonical_manifest_payload(
     )
 }
 
+pub fn canonical_portable_manifest_payload(
+    version: &str,
+    arch: &str,
+    portable_name: &str,
+    portable_url: &str,
+    portable_sha256: &str,
+) -> String {
+    format!(
+        "KITBROWSER_PORTABLE_MANIFEST_V1\nversion={version}\narch={arch}\nportable_name={portable_name}\nportable_url={portable_url}\nportable_sha256={portable_sha256}\n"
+    )
+}
+
 pub fn parse_and_verify_signed_manifest(
     body: &str,
     expected_version: &str,
@@ -1035,6 +1050,41 @@ pub fn parse_and_verify_signed_manifest(
         return Err("Update manifest signature verification failed.".to_string());
     }
 
+    let (portable_name, portable_url, portable_sha256) =
+        if let (Some(p_name), Some(p_url), Some(p_sha), Some(p_sig_hex)) = (
+            extract_top_level_json_string_field(trimmed, "portable_name"),
+            extract_top_level_json_string_field(trimmed, "portable_url"),
+            extract_top_level_json_string_field(trimmed, "portable_sha256"),
+            extract_top_level_json_string_field(trimmed, "portable_signature"),
+        ) {
+            if !p_name.starts_with("KitBrowser-Portable-x64-") || !p_name.ends_with(".zip") {
+                return Err("Manifest portable_name is invalid.".to_string());
+            }
+            if !is_allowed_download_url_for_feed(&p_url, allow_loopback) {
+                return Err(
+                    "Manifest portable_url is not an allowed release asset URL.".to_string()
+                );
+            }
+            let p_sha_low = p_sha.trim().to_ascii_lowercase();
+            if p_sha_low.len() != 64 || !p_sha_low.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("Manifest portable_sha256 must be 64 hex chars.".to_string());
+            }
+            let p_sig_vec = hex_decode(&p_sig_hex).ok_or_else(|| {
+                "Invalid hex encoding in manifest portable_signature.".to_string()
+            })?;
+            let p_sig_rs: [u8; 64] = p_sig_vec.try_into().map_err(|_| {
+                "Manifest portable_signature must be 64-byte raw P-256 r||s.".to_string()
+            })?;
+            let p_payload =
+                canonical_portable_manifest_payload(&version, &arch, &p_name, &p_url, &p_sha_low);
+            if !verify_ecdsa_p256_sha256(pubkey_xy, p_payload.as_bytes(), &p_sig_rs)? {
+                return Err("Update manifest portable_signature verification failed.".to_string());
+            }
+            (Some(p_name), Some(p_url), Some(p_sha_low))
+        } else {
+            (None, None, None)
+        };
+
     Ok(SignedUpdateManifest {
         version,
         arch,
@@ -1042,6 +1092,9 @@ pub fn parse_and_verify_signed_manifest(
         installer_url,
         installer_sha256,
         signature_hex,
+        portable_name,
+        portable_url,
+        portable_sha256,
     })
 }
 
@@ -1083,23 +1136,64 @@ pub fn fetch_and_verify_manifest_blocking(
     )
 }
 
+pub fn download_verified_update_package_blocking(
+    manifest: &SignedUpdateManifest,
+    updates_dir: &Path,
+    is_installed: bool,
+    progress_slot: &Arc<Mutex<UpdateDownloadState>>,
+) -> Result<PathBuf, String> {
+    if !is_installed
+        && let (Some(p_name), Some(p_url), Some(p_sha)) = (
+            manifest.portable_name.as_ref(),
+            manifest.portable_url.as_ref(),
+            manifest.portable_sha256.as_ref(),
+        )
+    {
+        return download_verified_package_file_blocking(
+            &manifest.version,
+            p_name,
+            p_url,
+            p_sha,
+            updates_dir,
+            progress_slot,
+        );
+    }
+    download_verified_installer_blocking(manifest, updates_dir, progress_slot)
+}
+
 pub fn download_verified_installer_blocking(
     manifest: &SignedUpdateManifest,
     updates_dir: &Path,
     progress_slot: &Arc<Mutex<UpdateDownloadState>>,
 ) -> Result<PathBuf, String> {
+    download_verified_package_file_blocking(
+        &manifest.version,
+        &manifest.installer_name,
+        &manifest.installer_url,
+        &manifest.installer_sha256,
+        updates_dir,
+        progress_slot,
+    )
+}
+
+fn download_verified_package_file_blocking(
+    version: &str,
+    pkg_name: &str,
+    pkg_url: &str,
+    pkg_sha256: &str,
+    updates_dir: &Path,
+    progress_slot: &Arc<Mutex<UpdateDownloadState>>,
+) -> Result<PathBuf, String> {
     fs::create_dir_all(updates_dir)
         .map_err(|e| format!("Failed creating updates directory: {e}"))?;
-    let final_path = updates_dir.join(&manifest.installer_name);
-    if final_path.is_file()
-        && sha256_file_hex(&final_path).is_ok_and(|h| h == manifest.installer_sha256)
-    {
+    let final_path = updates_dir.join(pkg_name);
+    if final_path.is_file() && sha256_file_hex(&final_path).is_ok_and(|h| h == pkg_sha256) {
         return Ok(final_path);
     }
-    let part_path = updates_dir.join(format!("{}.part", manifest.installer_name));
+    let part_path = updates_dir.join(format!("{pkg_name}.part"));
     let _ = fs::remove_file(&part_path);
 
-    let trimmed = manifest.installer_url.trim();
+    let trimmed = pkg_url.trim();
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
@@ -1270,7 +1364,7 @@ pub fn download_verified_installer_blocking(
             }
             if let Ok(mut g) = progress_slot.lock() {
                 *g = UpdateDownloadState::Downloading {
-                    version: manifest.version.clone(),
+                    version: version.to_string(),
                     downloaded_bytes: downloaded,
                     total_bytes,
                 };
@@ -1306,11 +1400,10 @@ pub fn download_verified_installer_blocking(
             return Err(e);
         }
     };
-    if actual_sha != manifest.installer_sha256 {
+    if actual_sha != pkg_sha256 {
         let _ = fs::remove_file(&part_path);
         return Err(format!(
-            "Downloaded installer failed SHA-256 verification (expected {}, got {actual_sha}).",
-            manifest.installer_sha256
+            "Downloaded package failed SHA-256 verification (expected {pkg_sha256}, got {actual_sha})."
         ));
     }
 
@@ -1337,6 +1430,19 @@ pub fn build_installer_handoff_script(
     } else {
         "@('--reopen-session')".to_string()
     };
+    let is_zip = installer_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip && let Some(dir) = portable_target_dir {
+        let dq = dir.to_string_lossy().replace('\'', "''");
+        return format!(
+            "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+             Expand-Archive -LiteralPath '{inst_q}' -DestinationPath '{dq}' -Force; \
+             Remove-Item -LiteralPath '{inst_q}' -Force -ErrorAction SilentlyContinue; \
+             Start-Process -FilePath '{exe_q}' -ArgumentList {prof_arg}"
+        );
+    }
     let inst_args = if let Some(dir) = portable_target_dir {
         let dq = dir.to_string_lossy().replace('\'', "''");
         format!("'/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/DIR={dq}'")
@@ -1346,7 +1452,7 @@ pub fn build_installer_handoff_script(
     format!(
         "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
          $p = Start-Process -FilePath '{inst_q}' -ArgumentList {inst_args} -Wait -PassThru; \
-         if ($p.ExitCode -eq 0) {{ Start-Process -FilePath '{exe_q}' -ArgumentList {prof_arg} }}"
+         if ($p.ExitCode -eq 0) {{ Remove-Item -LiteralPath '{inst_q}' -Force -ErrorAction SilentlyContinue; Start-Process -FilePath '{exe_q}' -ArgumentList {prof_arg} }}"
     )
 }
 
@@ -1599,5 +1705,10 @@ mod tests {
         let portable_script = build_installer_handoff_script(42, inst, exe, None, Some(port_dir));
         assert!(portable_script.contains("'/NOICONS'"));
         assert!(portable_script.contains("'/DIR=C:\\Users\\Test\\KitBrowser'"));
+
+        let zip_pkg = Path::new(r"C:\Temp\KitBrowser-Portable-x64-1.5.0.zip");
+        let zip_script = build_installer_handoff_script(42, zip_pkg, exe, None, Some(port_dir));
+        assert!(zip_script.contains("Expand-Archive"));
+        assert!(zip_script.contains("Remove-Item"));
     }
 }

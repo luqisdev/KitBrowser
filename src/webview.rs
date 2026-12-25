@@ -187,6 +187,18 @@ pub enum WebViewEvent {
         result_file_path: String,
         can_resume: bool,
     },
+    ScreenshotSaved {
+        path: std::path::PathBuf,
+        ok: bool,
+        error: Option<String>,
+    },
+    SplitControllerCreated {
+        result: Result<ICoreWebView2Controller, String>,
+    },
+    SplitStateChanged {
+        uri: String,
+        title: String,
+    },
 }
 
 pub fn format_download_interrupt_reason(reason: i32) -> &'static str {
@@ -595,6 +607,134 @@ impl LiveController {
         self.execute_script_fire_and_forget("window.print();");
     }
 
+    pub fn toggle_reader_mode(&self) {
+        let script = r#"(function(){
+var id='__kitbw_reader_overlay';
+var existing=document.getElementById(id);
+if(existing){
+  existing.remove();
+  if(document.body)document.body.style.overflow='';
+  return;
+}
+var root=document.querySelector('article')||document.querySelector('main')||document.body;
+if(!root)return;
+var blocks=root.querySelectorAll('h1,h2,h3,h4,p,blockquote,pre,ul,ol');
+var ov=document.createElement('div');
+ov.id=id;
+ov.style.cssText='position:fixed;inset:0;z-index:2147483647;background:#16161e;color:#e6e6f2;overflow-y:auto;padding:36px 20px 64px;font-family:"Segoe UI",system-ui,sans-serif;';
+var bar=document.createElement('div');
+bar.style.cssText='max-width:720px;margin:0 auto 24px;display:flex;justify-content:space-between;align-items:center;padding-bottom:12px;border-bottom:1px solid #2e2e3e;font-size:13px;color:#9d9db5;';
+var lbl=document.createElement('span');
+lbl.textContent='KitBrowser Reader Mode';
+var btn=document.createElement('button');
+btn.textContent='Exit Reader Mode (Alt+R)';
+btn.style.cssText='background:#2b2b3d;color:#e6e6f2;border:1px solid #44445c;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px;';
+btn.onclick=function(){ov.remove();if(document.body)document.body.style.overflow='';};
+bar.appendChild(lbl);bar.appendChild(btn);
+ov.appendChild(bar);
+var art=document.createElement('article');
+art.style.cssText='max-width:720px;margin:0 auto;font-size:18px;line-height:1.75;';
+var title=document.createElement('h1');
+title.textContent=document.title||'Article';
+title.style.cssText='font-size:30px;line-height:1.3;margin:0 0 20px;color:#ffffff;';
+art.appendChild(title);
+var count=0;
+for(var i=0;i<blocks.length&&count<250;i++){
+  var el=blocks[i];
+  var txt=(el.innerText||'').trim();
+  if(txt.length<20&&el.tagName!=='H1'&&el.tagName!=='H2'&&el.tagName!=='PRE')continue;
+  var clone=el.cloneNode(true);
+  clone.removeAttribute('style');clone.removeAttribute('class');
+  if(el.tagName==='PRE'){clone.style.cssText='background:#1f1f2b;padding:14px;border-radius:8px;overflow-x:auto;font-size:14px;';}
+  else if(el.tagName==='BLOCKQUOTE'){clone.style.cssText='border-left:3px solid #9b87f5;margin:16px 0;padding-left:16px;color:#c5c5dc;';}
+  else if(el.tagName[0]==='H'){clone.style.cssText='margin:26px 0 12px;color:#f5f5ff;line-height:1.35;';}
+  else{clone.style.cssText='margin:0 0 16px;';}
+  art.appendChild(clone);
+  count++;
+}
+if(count===0){
+  var p=document.createElement('p');
+  p.textContent=(root.innerText||'').slice(0,12000);
+  art.appendChild(p);
+}
+ov.appendChild(art);
+if(document.body)document.body.style.overflow='hidden';
+document.documentElement.appendChild(ov);
+})();"#;
+        self.execute_script_fire_and_forget(script);
+    }
+
+    pub fn capture_preview_to_png(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
+        use webview2_com::CapturePreviewCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+        use windows::Win32::System::Com::{STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
+            sink(WebViewEvent::ScreenshotSaved {
+                path,
+                ok: false,
+                error: Some("Could not allocate screenshot stream.".to_string()),
+            });
+            return false;
+        };
+        let path_cb = path.clone();
+        let stream_cb = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
+            match res {
+                Ok(()) => {
+                    let mut stat = STATSTG::default();
+                    let write_res = unsafe {
+                        let _ = stream_cb.Stat(&mut stat, STATFLAG_NONAME);
+                        let total = stat.cbSize as usize;
+                        let _ = stream_cb.Seek(0, STREAM_SEEK_SET, None);
+                        let mut buf = vec![0u8; total];
+                        let mut read = 0u32;
+                        let hr =
+                            stream_cb.Read(buf.as_mut_ptr().cast(), total as u32, Some(&mut read));
+                        if hr.is_ok() {
+                            buf.truncate(read as usize);
+                            std::fs::write(&path_cb, &buf).map_err(|e| e.to_string())
+                        } else {
+                            Err(format!("Stream read failed: {hr:?}"))
+                        }
+                    };
+                    match write_res {
+                        Ok(()) => sink(WebViewEvent::ScreenshotSaved {
+                            path: path_cb,
+                            ok: true,
+                            error: None,
+                        }),
+                        Err(e) => sink(WebViewEvent::ScreenshotSaved {
+                            path: path_cb,
+                            ok: false,
+                            error: Some(e),
+                        }),
+                    }
+                }
+                Err(e) => sink(WebViewEvent::ScreenshotSaved {
+                    path: path_cb,
+                    ok: false,
+                    error: Some(format!("CapturePreview failed: {e}")),
+                }),
+            }
+            Ok(())
+        }));
+        unsafe {
+            self.webview
+                .CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &handler,
+                )
+                .is_ok()
+        }
+    }
+
     pub fn clear_browsing_data_with_completion(
         &self,
         clear_cookies: bool,
@@ -920,6 +1060,8 @@ pub struct WebViewHost {
     last_parent_hwnd: HWND,
     dns_additional_args: Option<String>,
     is_private: bool,
+    split_live: Option<LiveController>,
+    split_pending_url: Option<String>,
 }
 
 impl WebViewHost {
@@ -960,6 +1102,8 @@ impl WebViewHost {
             last_parent_hwnd: HWND::default(),
             dns_additional_args: None,
             is_private: false,
+            split_live: None,
+            split_pending_url: None,
         }
     }
 
@@ -1005,6 +1149,7 @@ impl WebViewHost {
     }
 
     pub fn release_all_controllers_and_environment(&mut self) {
+        self.close_split_view();
         self.pending_target = None;
         self.controller_creating_for = None;
         self.live_active_flag.set(false);
@@ -1167,6 +1312,140 @@ impl WebViewHost {
             return retained.set_muted(muted);
         }
         false
+    }
+
+    pub fn toggle_active_reader_mode(&self) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            live.toggle_reader_mode();
+            return true;
+        }
+        false
+    }
+
+    pub fn capture_active_screenshot(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            return live.capture_preview_to_png(path, sink);
+        }
+        false
+    }
+
+    pub fn open_split_view(
+        &mut self,
+        hwnd: HWND,
+        url: String,
+        sink: EventSink,
+    ) -> Result<(), String> {
+        self.close_split_view();
+        let Some(env) = self.environment.clone() else {
+            return Err("Open a web page first to use Split View.".to_string());
+        };
+        self.split_pending_url = Some(url);
+        let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+            move |error_code, controller| {
+                let result = match (error_code, controller) {
+                    (Ok(()), Some(ctrl)) => Ok(ctrl),
+                    (Err(e), _) => Err(format!("Split View controller failed: {e}")),
+                    (Ok(()), None) => Err("Split View returned null controller.".to_string()),
+                };
+                sink(WebViewEvent::SplitControllerCreated { result });
+                Ok(())
+            },
+        ));
+        self.create_controller_for_hwnd(&env, hwnd, &handler)
+            .map_err(|e| format!("Split View CreateCoreWebView2Controller failed: {e}"))
+    }
+
+    pub fn attach_split_controller(
+        &mut self,
+        bounds: RECT,
+        controller: ICoreWebView2Controller,
+        sink: EventSink,
+    ) -> Result<(), String> {
+        let webview = unsafe {
+            controller
+                .CoreWebView2()
+                .map_err(|e| format!("Split View CoreWebView2 failed: {e}"))?
+        };
+        let sink_sc = Rc::clone(&sink);
+        let sc_handler: ICoreWebView2SourceChangedEventHandler =
+            SourceChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(wv) = sender {
+                    let (uri, title) = read_webview_state(&wv);
+                    sink_sc(WebViewEvent::SplitStateChanged { uri, title });
+                }
+                Ok(())
+            }));
+        let mut sc_tok = 0i64;
+        let _ = unsafe { webview.add_SourceChanged(&sc_handler, &mut sc_tok) };
+
+        let sink_tc = Rc::clone(&sink);
+        let tc_handler: ICoreWebView2DocumentTitleChangedEventHandler =
+            DocumentTitleChangedEventHandler::create(Box::new(move |sender, _args| {
+                if let Some(wv) = sender {
+                    let (uri, title) = read_webview_state(&wv);
+                    sink_tc(WebViewEvent::SplitStateChanged { uri, title });
+                }
+                Ok(())
+            }));
+        let mut tc_tok = 0i64;
+        let _ = unsafe { webview.add_DocumentTitleChanged(&tc_handler, &mut tc_tok) };
+
+        let nav_starting_token = register_nav_starting(&webview, 0, 0, Rc::clone(&sink))?;
+        let history_changed_token = register_history_changed(&webview, 0, 0, Rc::clone(&sink))?;
+        let nav_completed_token = register_nav_completed(&webview, 0, 0, Rc::clone(&sink))?;
+        let web_message_token = register_web_message_received(&webview, 0, 0, Rc::clone(&sink))?;
+        let new_window_token = register_new_window_requested(&webview, 0, 0, Rc::clone(&sink))?;
+        let web_resource_token = register_web_resource_requested(
+            &webview,
+            self.environment.as_ref(),
+            0,
+            0,
+            Rc::clone(&self.blocker),
+            Rc::clone(&self.active_page_url),
+            Rc::clone(&sink),
+        );
+
+        let live = LiveController {
+            tab_id: 0,
+            epoch: 0,
+            controller,
+            webview,
+            nav_starting_token,
+            source_changed_token: sc_tok,
+            history_changed_token,
+            title_changed_token: tc_tok,
+            nav_completed_token,
+            web_message_token,
+            new_window_token,
+            download_starting_token: None,
+            web_resource_token,
+            audio_playing_token: None,
+            muted_changed_token: None,
+            find_controller: None,
+            find_options: None,
+            find_active_match_token: None,
+            find_match_count_token: None,
+            active_find_seq: Rc::new(Cell::new(0)),
+        };
+        live.set_bounds_with_visibility(bounds, true);
+        if let Some(url) = self.split_pending_url.take() {
+            let _ = live.navigate(&url);
+        }
+        self.split_live = Some(live);
+        Ok(())
+    }
+
+    pub fn set_split_bounds(&self, bounds: RECT, visible: bool) {
+        if let Some(ref split) = self.split_live {
+            split.set_bounds_with_visibility(bounds, visible);
+        }
+    }
+
+    pub fn close_split_view(&mut self) {
+        self.split_pending_url = None;
+        if let Some(split) = self.split_live.take() {
+            split.close_and_unregister();
+        }
     }
 
     pub fn park_retained_tab(
