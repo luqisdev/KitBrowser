@@ -175,25 +175,25 @@ const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
 
-// Smoked Graphite palette: cool charcoal glass surfaces, soft lavender accent.
-const COL_BG_TAB_STRIP: COLORREF = rgb(0x14, 0x15, 0x1C);
-const COL_BG_TAB_IDLE: COLORREF = rgb(0x1D, 0x1F, 0x29);
-const COL_BG_TAB_HOVER: COLORREF = rgb(0x27, 0x2A, 0x37);
-const COL_BG_TAB_ACTIVE: COLORREF = rgb(0x42, 0x3A, 0x61);
-const COL_BG_NAV_BAR: COLORREF = rgb(0x1B, 0x1D, 0x27);
-const COL_BG_INPUT: COLORREF = rgb(0x22, 0x24, 0x30);
-const COL_BG_CANVAS: COLORREF = rgb(0x12, 0x13, 0x1A);
-const COL_BG_CARD: COLORREF = rgb(0x20, 0x22, 0x2D);
-const COL_BG_BTN_HOVER: COLORREF = rgb(0x2C, 0x2F, 0x3E);
-const COL_BG_BTN_PRESSED: COLORREF = rgb(0x18, 0x1A, 0x22);
-const COL_BORDER_SUBTLE: COLORREF = rgb(0x30, 0x33, 0x44);
-const COL_BORDER_ACTIVE: COLORREF = rgb(0x6D, 0x63, 0x9C);
-const COL_ACCENT: COLORREF = rgb(0xB6, 0xA9, 0xF5);
-const COL_ACCENT_SUBTLE: COLORREF = rgb(0x34, 0x2E, 0x52);
-const COL_WARN_NOMATCH: COLORREF = rgb(0xF2, 0x8B, 0x8B);
-const COL_TEXT_PRIMARY: COLORREF = rgb(0xEE, 0xF0, 0xF6);
-const COL_TEXT_SECONDARY: COLORREF = rgb(0xA5, 0xAD, 0xBF);
-const COL_TEXT_DISABLED: COLORREF = rgb(0x5B, 0x61, 0x72);
+// Apple-inspired Graphite palette: soft macOS Sonoma charcoal surfaces, calm system-blue accent.
+const COL_BG_TAB_STRIP: COLORREF = rgb(0x16, 0x16, 0x18);
+const COL_BG_TAB_IDLE: COLORREF = rgb(0x22, 0x22, 0x25);
+const COL_BG_TAB_HOVER: COLORREF = rgb(0x2D, 0x2D, 0x31);
+const COL_BG_TAB_ACTIVE: COLORREF = rgb(0x32, 0x33, 0x38);
+const COL_BG_NAV_BAR: COLORREF = rgb(0x1D, 0x1D, 0x20);
+const COL_BG_INPUT: COLORREF = rgb(0x26, 0x26, 0x2A);
+const COL_BG_CANVAS: COLORREF = rgb(0x18, 0x18, 0x1A);
+const COL_BG_CARD: COLORREF = rgb(0x24, 0x24, 0x28);
+const COL_BG_BTN_HOVER: COLORREF = rgb(0x34, 0x34, 0x39);
+const COL_BG_BTN_PRESSED: COLORREF = rgb(0x2B, 0x2B, 0x2F);
+const COL_BORDER_SUBTLE: COLORREF = rgb(0x33, 0x33, 0x38);
+const COL_BORDER_ACTIVE: COLORREF = rgb(0x4C, 0x52, 0x62);
+const COL_ACCENT: COLORREF = rgb(0x64, 0xA2, 0xFF);
+const COL_ACCENT_SUBTLE: COLORREF = rgb(0x24, 0x33, 0x4A);
+const COL_WARN_NOMATCH: COLORREF = rgb(0xFF, 0x8A, 0x80);
+const COL_TEXT_PRIMARY: COLORREF = rgb(0xF5, 0xF5, 0xF7);
+const COL_TEXT_SECONDARY: COLORREF = rgb(0x98, 0x98, 0x9F);
+const COL_TEXT_DISABLED: COLORREF = rgb(0x5C, 0x5C, 0x63);
 const EM_SETCUEBANNER: u32 = 0x1501;
 
 #[derive(Clone, Copy)]
@@ -2835,11 +2835,7 @@ impl BrowserApp {
             }
         }
         let st_panel_top = panel_top + panel_h + hx_panel_h + dl_panel_h;
-        let rail_w = if !self.is_fullscreen && width >= self.layout.scale(480) {
-            self.layout.scale(46)
-        } else {
-            0
-        };
+        let rail_w = 0;
         self.layout.left_rail_rect = RECT {
             left: 0,
             top: st_panel_top,
@@ -3432,12 +3428,16 @@ impl BrowserApp {
         } else {
             self.layout.toolbar_media_btn_rect = RECT::default();
         }
-        let pill_right =
-            (media_anchor_left - self.layout.scale(8)).max(nav_x + self.layout.scale(76));
+        let max_pill_right =
+            (media_anchor_left - self.layout.scale(10)).max(nav_x + self.layout.scale(76));
+        let avail_pill_w = (max_pill_right - nav_x).max(76);
+        let target_pill_w = avail_pill_w.min(self.layout.scale(560));
+        let centered_left =
+            ((width - target_pill_w) / 2).clamp(nav_x, (max_pill_right - target_pill_w).max(nav_x));
         self.layout.address_pill_rect = RECT {
-            left: nav_x,
+            left: centered_left,
             top: pill_y,
-            right: pill_right,
+            right: (centered_left + target_pill_w).min(max_pill_right),
             bottom: pill_y + pill_h,
         };
 
@@ -4152,29 +4152,29 @@ impl BrowserApp {
                     bottom: content.bottom - self.layout.scale(10),
                 };
             } else {
-                // Slim left category sidebar + centered/scrollable main pane
-                let side_w = self.layout.scale(196).min((cw * 28) / 100);
+                // macOS System Settings split-pane: sidebar with search + centered main pane
+                let side_w = self.layout.scale(214).min((cw * 30) / 100);
                 self.layout.st_sidebar_rect = RECT {
                     left: content.left + pad,
                     top: content.top + pad,
                     right: content.left + pad + side_w,
                     bottom: content.bottom - pad,
                 };
-                let cat_h = self.layout.scale(34);
-                let cat_gap = self.layout.scale(6);
-                let mut cy = self.layout.st_sidebar_rect.top + self.layout.scale(42);
+                let cat_h = self.layout.scale(32);
+                let cat_gap = self.layout.scale(3);
+                let mut cy = self.layout.st_sidebar_rect.top + self.layout.scale(78);
                 for i in 0..9 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: self.layout.st_sidebar_rect.left,
                         top: cy,
-                        right: self.layout.st_sidebar_rect.right - self.layout.scale(10),
+                        right: self.layout.st_sidebar_rect.right - self.layout.scale(12),
                         bottom: cy + cat_h,
                     };
                     cy += cat_h + cat_gap;
                 }
                 let pane_avail = (content.right - pad)
                     - (self.layout.st_sidebar_rect.right + self.layout.scale(24));
-                let pane_w = pane_avail.min(self.layout.scale(760)).max(180);
+                let pane_w = pane_avail.min(self.layout.scale(700)).max(180);
                 let pane_left = self.layout.st_sidebar_rect.right
                     + self.layout.scale(24)
                     + ((pane_avail - pane_w).max(0) / 2);
@@ -4189,10 +4189,10 @@ impl BrowserApp {
             let mp = self.layout.st_main_pane_rect;
             let mp_w = (mp.right - mp.left).max(160);
             let hdr_h = self.layout.scale(38);
-            let btn_h = self.layout.scale(30);
+            let btn_h = self.layout.scale(28);
             let btn_y = mp.top + (hdr_h - btn_h) / 2;
 
-            let restore_w = self.layout.scale(132).min((mp_w * 36) / 100);
+            let restore_w = self.layout.scale(124).min((mp_w * 34) / 100);
             self.layout.st_panel_restore_defaults_btn_rect = RECT {
                 left: mp.right - restore_w,
                 top: btn_y,
@@ -4201,15 +4201,24 @@ impl BrowserApp {
             };
             self.layout.st_panel_close_btn_rect = RECT::default();
 
-            let search_right = (self.layout.st_panel_restore_defaults_btn_rect.left
-                - self.layout.scale(10))
-            .max(mp.left + 80);
-            self.layout.st_search_pill_rect = RECT {
-                left: mp.left,
-                top: mp.top + self.layout.scale(2),
-                right: search_right,
-                bottom: mp.top + hdr_h - self.layout.scale(2),
-            };
+            if narrow {
+                let search_right = (self.layout.st_panel_restore_defaults_btn_rect.left
+                    - self.layout.scale(10))
+                .max(mp.left + 80);
+                self.layout.st_search_pill_rect = RECT {
+                    left: mp.left,
+                    top: mp.top + self.layout.scale(2),
+                    right: search_right,
+                    bottom: mp.top + hdr_h - self.layout.scale(2),
+                };
+            } else {
+                self.layout.st_search_pill_rect = RECT {
+                    left: self.layout.st_sidebar_rect.left,
+                    top: self.layout.st_sidebar_rect.top + self.layout.scale(36),
+                    right: self.layout.st_sidebar_rect.right - self.layout.scale(12),
+                    bottom: self.layout.st_sidebar_rect.top + self.layout.scale(66),
+                };
+            }
             let s_edit_h = self.layout.scale(20);
             let s_edit_y = self.layout.st_search_pill_rect.top
                 + ((self.layout.st_search_pill_rect.bottom - self.layout.st_search_pill_rect.top)
@@ -4257,7 +4266,11 @@ impl BrowserApp {
             } else {
                 None
             };
-            let list_top = mp.top + hdr_h + self.layout.scale(34);
+            let list_top = if narrow {
+                mp.top + hdr_h + self.layout.scale(34)
+            } else {
+                mp.top + hdr_h + self.layout.scale(12)
+            };
             let list_bottom = mp.bottom;
             let row_h = if narrow {
                 self.layout.scale(96)
@@ -8336,7 +8349,7 @@ impl BrowserApp {
     }
 
     fn animated_st_cat_indicator_pos(&self, cat: usize) -> f32 {
-        let target = cat.min(6) as f32;
+        let target = cat.min(8) as f32;
         if let Some((from_pos, start)) = self.ui_anim.st_cat_anim {
             let now = self.anim_now();
             let t = (now.duration_since(start).as_secs_f32() * 1000.0 / ANIM_SETTINGS_CAT_MS)
@@ -20471,16 +20484,16 @@ impl BrowserApp {
                 let emp = self.tab_active_anim_factor(vis.tab_id);
                 (
                     pal.bg_tab_active,
-                    (112.0 + 58.0 * emp) as u8,
-                    pal.accent,
-                    if is_kb_focused { 220 } else { 110 },
+                    (175.0 + 45.0 * emp) as u8,
+                    pal.border_active,
+                    if is_kb_focused { 220 } else { 95 },
                 )
             } else if is_pressed {
-                (pal.bg_btn_pressed, 165, pal.border_active, 120)
+                (pal.bg_btn_pressed, 150, pal.border_subtle, 60)
             } else if is_hovered {
-                (pal.bg_tab_hover, 108, pal.border_subtle, 85)
+                (pal.bg_tab_hover, 96, pal.border_subtle, 0)
             } else {
-                (pal.bg_tab_idle, 44, pal.border_subtle, 38)
+                (pal.bg_tab_idle, 0, pal.border_subtle, 0)
             };
 
             draw_round_box_alpha(
@@ -23039,12 +23052,12 @@ impl BrowserApp {
                 let c_bg = if pressed {
                     pal.bg_btn_pressed
                 } else if selected {
-                    pal.bg_card
+                    pal.accent_subtle
                 } else {
                     pal.bg_tab_hover
                 };
                 let c_border = if pressed { pal.accent } else { c_bg };
-                draw_round_box(hdc, cat_rc, self.layout.scale(8), c_bg, c_border);
+                draw_round_box(hdc, cat_rc, self.layout.scale(10), c_bg, c_border);
             }
             let icon_sz = self.layout.scale(16);
             let icon_y = cat_rc.top + ((cat_rc.bottom - cat_rc.top) - icon_sz) / 2;
@@ -23075,7 +23088,8 @@ impl BrowserApp {
                     4 => draw_icon_shield(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
                     5 => draw_icon_info(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
                     6 => draw_icon_keyboard(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
-                    _ => draw_icon_globe(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    7 => draw_icon_globe(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
+                    _ => draw_icon_settings(hdc, cat_icon_rc, cat_icon_col, self.icon_stroke_w()),
                 }
             }
             let mut tr = RECT {
@@ -23133,12 +23147,20 @@ impl BrowserApp {
             let bar_y = c0.top + (cat_pos * step_y).round() as i32;
             let bar_h = (c0.bottom - c0.top).max(20);
             let bar = RECT {
-                left: c0.left + self.layout.scale(3),
-                top: bar_y + self.layout.scale(7),
-                right: c0.left + self.layout.scale(6),
-                bottom: bar_y + bar_h - self.layout.scale(7),
+                left: c0.left + self.layout.scale(4),
+                top: bar_y + self.layout.scale(9),
+                right: c0.left + self.layout.scale(7),
+                bottom: bar_y + bar_h - self.layout.scale(9),
             };
-            fill_solid_rect(hdc, bar, pal.accent);
+            draw_round_box(hdc, bar, self.layout.scale(2), pal.accent, pal.accent);
+
+            let sep_rc = RECT {
+                left: self.layout.st_sidebar_rect.right,
+                top: self.layout.st_sidebar_rect.top + self.layout.scale(8),
+                right: self.layout.st_sidebar_rect.right + 1,
+                bottom: self.layout.st_sidebar_rect.bottom - self.layout.scale(8),
+            };
+            let _ = gdip::fill_rect_alpha(hdc, sep_rc, pal.border_subtle, 85);
         }
 
         // Main pane header: Search settings pill + Restore defaults button
@@ -23243,44 +23265,64 @@ impl BrowserApp {
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
 
-        // Saved status line
-        let status_top = mp.top + self.layout.scale(42);
-        let mut status_rc = RECT {
+        // Clean macOS-style page title + optional status toast
+        let status_top = if narrow {
+            mp.top + self.layout.scale(40)
+        } else {
+            mp.top + self.layout.scale(4)
+        };
+        let page_title = if !self.settings_search_query.trim().is_empty() {
+            "Search results"
+        } else {
+            categories
+                .get(self.settings_selected_category)
+                .copied()
+                .unwrap_or("Settings")
+        };
+        let title_max_r = if narrow {
+            mp.right
+        } else {
+            (self.layout.st_panel_restore_defaults_btn_rect.left - self.layout.scale(12))
+                .max(mp.left + 120)
+        };
+        let mut title_rc = RECT {
             left: mp.left + self.layout.scale(2),
             top: status_top,
-            right: mp.right,
-            bottom: status_top + self.layout.scale(22),
-        };
-        let (status_txt, status_col) = if let Some((ref msg, is_err)) = self.settings_status_message
-        {
-            (
-                msg.clone(),
-                if is_err { pal.warn_nomatch } else { pal.accent },
-            )
-        } else {
-            (
-                format!(
-                    "Saved · Theme: {} · Animations: {} · Search: {} · Startup restore: {}",
-                    eff.theme.display_name(),
-                    eff.animations.display_name(),
-                    eff.search_engine.display_name(),
-                    if eff.offer_restore_tabs_at_startup {
-                        "On"
-                    } else {
-                        "Off"
-                    }
-                ),
-                pal.text_secondary,
-            )
+            right: if self.settings_status_message.is_some() {
+                (mp.left + (title_max_r - mp.left) / 2).max(mp.left + 110)
+            } else {
+                title_max_r
+            },
+            bottom: status_top + self.layout.scale(28),
         };
         draw_text_line(
             hdc,
-            &status_txt,
-            &mut status_rc,
-            self.fonts.small_font,
-            status_col,
+            page_title,
+            &mut title_rc,
+            self.fonts.search_font,
+            pal.text_primary,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
+        if let Some((ref msg, is_err)) = self.settings_status_message {
+            let mut status_rc = RECT {
+                left: title_rc.right + self.layout.scale(10),
+                top: status_top + self.layout.scale(2),
+                right: title_max_r,
+                bottom: status_top + self.layout.scale(26),
+            };
+            draw_text_line(
+                hdc,
+                msg,
+                &mut status_rc,
+                self.fonts.small_font,
+                if is_err { pal.warn_nomatch } else { pal.accent },
+                windows::Win32::Graphics::Gdi::DT_RIGHT
+                    | DT_VCENTER
+                    | DT_SINGLELINE
+                    | DT_END_ELLIPSIS
+                    | DT_NOPREFIX,
+            );
+        }
 
         let searching = !self.settings_search_query.trim().is_empty();
         let (show_appearance, show_startup, show_engine, show_download) =
@@ -23356,7 +23398,11 @@ impl BrowserApp {
             return;
         }
 
-        let scroll_clip_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(32);
+        let scroll_clip_top = if narrow {
+            self.layout.st_search_pill_rect.bottom + self.layout.scale(32)
+        } else {
+            mp.top + self.layout.scale(44)
+        };
         let saved_scroll_dc = unsafe {
             let s = windows::Win32::Graphics::Gdi::SaveDC(hdc);
             let _ = windows::Win32::Graphics::Gdi::IntersectClipRect(
@@ -30486,14 +30532,14 @@ mod gdip {
         let y = rc.top as f32;
         let (c_base, glow_tr, glow_bl) = match theme {
             BrowserTheme::Graphite => (
-                rgb(0x12, 0x13, 0x1A),
-                rgb(0x78, 0x60, 0xBA),
-                rgb(0x60, 0x4B, 0x9C),
+                rgb(0x18, 0x18, 0x1A),
+                rgb(0x34, 0x48, 0x66),
+                rgb(0x2A, 0x3A, 0x52),
             ),
             BrowserTheme::Midnight => (
                 rgb(0x0D, 0x11, 0x1A),
-                rgb(0x36, 0x62, 0x9E),
-                rgb(0x28, 0x4C, 0x7E),
+                rgb(0x32, 0x58, 0x8E),
+                rgb(0x24, 0x42, 0x6E),
             ),
             BrowserTheme::Custom => return false,
         };
