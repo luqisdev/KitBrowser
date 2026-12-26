@@ -48,12 +48,13 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2FindStartCompletedHandler, ICoreWebView2HistoryChangedEventHandler,
     ICoreWebView2IsDocumentPlayingAudioChangedEventHandler,
     ICoreWebView2IsMutedChangedEventHandler, ICoreWebView2NavigationCompletedEventArgs,
-    ICoreWebView2NavigationCompletedEventHandler, ICoreWebView2NavigationStartingEventArgs,
-    ICoreWebView2NavigationStartingEventHandler, ICoreWebView2NewWindowRequestedEventArgs,
-    ICoreWebView2NewWindowRequestedEventHandler, ICoreWebView2SourceChangedEventArgs,
-    ICoreWebView2SourceChangedEventHandler, ICoreWebView2StateChangedEventHandler,
-    ICoreWebView2WebMessageReceivedEventArgs, ICoreWebView2WebMessageReceivedEventHandler,
-    ICoreWebView2WebResourceRequestedEventArgs, ICoreWebView2WebResourceRequestedEventHandler,
+    ICoreWebView2NavigationCompletedEventArgs2, ICoreWebView2NavigationCompletedEventHandler,
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NavigationStartingEventHandler,
+    ICoreWebView2NewWindowRequestedEventArgs, ICoreWebView2NewWindowRequestedEventHandler,
+    ICoreWebView2SourceChangedEventArgs, ICoreWebView2SourceChangedEventHandler,
+    ICoreWebView2StateChangedEventHandler, ICoreWebView2WebMessageReceivedEventArgs,
+    ICoreWebView2WebMessageReceivedEventHandler, ICoreWebView2WebResourceRequestedEventArgs,
+    ICoreWebView2WebResourceRequestedEventHandler,
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler, BytesReceivedChangedEventHandler,
@@ -115,6 +116,7 @@ pub enum WebViewEvent {
         navigation_id: u64,
         is_success: bool,
         web_error_status: i32,
+        http_status_code: i32,
         uri: String,
         title: String,
     },
@@ -2874,6 +2876,7 @@ fn register_nav_completed(
             move |sender, args: Option<ICoreWebView2NavigationCompletedEventArgs>| {
                 let mut is_success = BOOL::default();
                 let mut status = 0i32;
+                let mut http_status = 0i32;
                 let mut nav_id = 0u64;
                 if let Some(args) = args {
                     unsafe {
@@ -2882,6 +2885,10 @@ fn register_nav_completed(
                         let mut err_status = Default::default();
                         if args.WebErrorStatus(&mut err_status).is_ok() {
                             status = err_status.0;
+                        }
+                        if let Ok(args2) = args.cast::<ICoreWebView2NavigationCompletedEventArgs2>()
+                        {
+                            let _ = args2.HttpStatusCode(&mut http_status);
                         }
                     }
                 }
@@ -2897,6 +2904,7 @@ fn register_nav_completed(
                     navigation_id: nav_id,
                     is_success: is_success.as_bool(),
                     web_error_status: status,
+                    http_status_code: http_status,
                     uri,
                     title,
                 });

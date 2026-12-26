@@ -11687,6 +11687,7 @@ impl BrowserApp {
                     navigation_id,
                     is_success,
                     web_error_status,
+                    http_status_code,
                     uri,
                     title,
                 } => {
@@ -11707,6 +11708,12 @@ impl BrowserApp {
                     let is_download_handoff = !is_success
                         && web_error_status == 9
                         && self.last_download_handoff == Some((tab_id, epoch));
+                    // WebView2 sets IsSuccess=false with WebErrorStatus=0 (UNKNOWN) for HTTP 4xx/5xx
+                    // responses (including Cloudflare/bot challenges, 403/404 pages, etc.) even though
+                    // the server responded and WebView2 rendered the page. Keep those visible!
+                    let is_http_response_page =
+                        !is_success && web_error_status == 0 && http_status_code >= 400;
+                    let show_rendered_page = is_success || is_http_response_page;
                     let attempted_url = if !uri.is_empty() && uri != "about:blank" {
                         Some(uri.clone())
                     } else {
@@ -11720,7 +11727,7 @@ impl BrowserApp {
                     let (should_record_visit, is_non_idempotent_post, committed_title) = {
                         let tab = self.tabs.active_tab_mut();
                         let should_rec = tab.history.should_record_persistent_visit();
-                        if is_success && !uri.is_empty() && uri != "about:blank" {
+                        if show_rendered_page && !uri.is_empty() && uri != "about:blank" {
                             tab.update_committed_url(uri.clone());
                             tab.address_draft.clone_from(&uri);
                             let opt_title = if title.is_empty() {
@@ -11731,7 +11738,7 @@ impl BrowserApp {
                             // If a page redirected within the same navigation epoch, replace the in-flight entry in place
                             tab.history.record_commit(&uri, opt_title, false, true);
                         }
-                        if is_success {
+                        if show_rendered_page {
                             tab.pending_url = None;
                             tab.failed_url = None;
                             if !title.is_empty() {
@@ -11791,7 +11798,7 @@ impl BrowserApp {
                             .is_some_and(|e| e.non_reconstructible_post);
                         (should_rec, is_post, tab.title.clone())
                     };
-                    if is_success {
+                    if show_rendered_page {
                         self.webview_host.set_live_visible(true);
                         self.apply_site_zoom_for_url(&uri);
                         if let Some((m_tab, m_epoch, m_url, m_key, m_time, m_playing)) =
