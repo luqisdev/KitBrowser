@@ -196,6 +196,11 @@ pub enum WebViewEvent {
         ok: bool,
         error: Option<String>,
     },
+    FullScreenElementChanged {
+        tab_id: TabId,
+        epoch: u64,
+        is_fullscreen: bool,
+    },
     SplitControllerCreated {
         result: Result<ICoreWebView2Controller, String>,
     },
@@ -2147,6 +2152,7 @@ impl WebViewHost {
                 register_web_message_received(&webview, tab_id, epoch, Rc::clone(sink))?;
             let new_window_token =
                 register_new_window_requested(&webview, tab_id, epoch, Rc::clone(sink))?;
+            let _fs_token = register_fullscreen_element_changed(&webview, tab_id, epoch, sink);
             let _perm_token = register_permission_requested(
                 &webview,
                 HWND::default(),
@@ -2278,6 +2284,7 @@ impl WebViewHost {
             register_web_message_received(&webview, tab_id, epoch, Rc::clone(sink))?;
         let new_window_token =
             register_new_window_requested(&webview, tab_id, epoch, Rc::clone(sink))?;
+        let _fs_token = register_fullscreen_element_changed(&webview, tab_id, epoch, sink);
         let _perm_token = register_permission_requested(
             &webview,
             HWND::default(),
@@ -2488,6 +2495,40 @@ fn read_webview_state(webview: &ICoreWebView2) -> (String, String) {
         };
 
         (uri, title)
+    }
+}
+
+fn register_fullscreen_element_changed(
+    webview: &ICoreWebView2,
+    tab_id: TabId,
+    epoch: u64,
+    sink: &EventSink,
+) -> Option<i64> {
+    use webview2_com::ContainsFullScreenElementChangedEventHandler;
+    let sink = Rc::clone(sink);
+    let handler =
+        ContainsFullScreenElementChangedEventHandler::create(Box::new(move |sender, _args| {
+            if let Some(wv) = sender {
+                let mut is_fs = BOOL::from(false);
+                if unsafe { wv.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
+                    sink(WebViewEvent::FullScreenElementChanged {
+                        tab_id,
+                        epoch,
+                        is_fullscreen: is_fs.as_bool(),
+                    });
+                }
+            }
+            Ok(())
+        }));
+    let mut token = 0i64;
+    if unsafe {
+        webview
+            .add_ContainsFullScreenElementChanged(&handler, &mut token)
+            .is_ok()
+    } {
+        Some(token)
+    } else {
+        None
     }
 }
 

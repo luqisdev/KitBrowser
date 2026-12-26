@@ -5,6 +5,7 @@
 /REPORT.md
 /release/
 /archive/
+*.docx
 
 # Local benchmark captures, raw logs, and test profiles (curated public harness is allowlisted below)
 /benchmarks/*

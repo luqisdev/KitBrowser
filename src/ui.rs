@@ -147,7 +147,7 @@ const ANIM_SETTINGS_CONTENT_MS: f32 = 200.0;
 const ANIM_CONTROL_HOVER_MS: f32 = 120.0;
 
 const SETTINGS_FOCUS_ITEM_COUNT: usize = 6;
-const BROWSER_MENU_ITEM_COUNT: usize = 9;
+const BROWSER_MENU_ITEM_COUNT: usize = 6;
 
 const SESSION_SAVE_DEBOUNCE_MS: u32 = 350;
 const BROWSING_HISTORY_SAVE_DEBOUNCE_MS: u32 = 450;
@@ -778,7 +778,7 @@ fn create_segoe_font(height: i32, weight: i32) -> HFONT {
             Default::default(),
             windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
             Default::default(),
-            w!("Segoe UI"),
+            w!("Segoe UI Variable Text"),
         )
     }
 }
@@ -2980,21 +2980,8 @@ impl BrowserApp {
             bottom: logo_y + logo_sz,
         };
         let ws_left = self.layout.tab_logo_rect.right + self.layout.scale(8);
-        let ws_name = self
-            .workspaces
-            .get(self.active_workspace_idx)
-            .map(|w| w.name.as_str())
-            .unwrap_or("Main");
-        let ws_chars = ws_name.chars().count().clamp(3, 12) as i32;
-        let ws_btn_w = (self.layout.scale(30) + ws_chars * self.layout.scale(6))
-            .clamp(self.layout.scale(62), self.layout.scale(116));
-        self.layout.workspace_btn_rect = RECT {
-            left: ws_left,
-            top: nb_top,
-            right: ws_left + ws_btn_w,
-            bottom: nb_top + new_btn_size,
-        };
-        let tabs_start_x = self.layout.workspace_btn_rect.right + self.layout.scale(6);
+        self.layout.workspace_btn_rect = RECT::default();
+        let tabs_start_x = ws_left;
 
         // Collect visible tabs (skip non-active tabs inside collapsed groups without waking parked tabs)
         let visible_tab_indices: Vec<usize> = self
@@ -8309,7 +8296,7 @@ impl BrowserApp {
     }
 
     pub fn select_settings_category(&mut self, cat: usize) {
-        let target = cat.min(7);
+        let target = cat.min(8);
         let prev_cat = self.settings_selected_category;
         let prev_bar_y = self.animated_st_cat_indicator_pos(prev_cat);
         self.settings_selected_category = target;
@@ -8635,11 +8622,8 @@ impl BrowserApp {
             1 => self.open_history_panel(),
             2 => self.open_downloads_panel(),
             3 => self.open_settings_panel(),
-            4 => self.open_memory_panel(),
-            5 => self.toggle_help_submenu(),
-            6 => self.toggle_reader_mode(),
-            7 => self.capture_screenshot(),
-            8 => self.toggle_split_view(None),
+            4 => self.toggle_help_submenu(),
+            5 => self.toggle_split_view(None),
             _ => return false,
         }
         true
@@ -12240,6 +12224,18 @@ impl BrowserApp {
                             Some(&self.layout.tab_strip_rect),
                             false,
                         );
+                    }
+                }
+                WebViewEvent::FullScreenElementChanged {
+                    tab_id,
+                    epoch,
+                    is_fullscreen,
+                } => {
+                    if tab_id == self.tabs.active_tab_id()
+                        && epoch == self.tabs.current_epoch()
+                        && self.is_fullscreen != is_fullscreen
+                    {
+                        self.set_fullscreen(is_fullscreen);
                     }
                 }
                 WebViewEvent::FindMatchStateChanged {
@@ -20306,45 +20302,47 @@ impl BrowserApp {
 
         // Workspace switcher pill on the left of the tab strip
         let ws_rc = self.layout.workspace_btn_rect;
-        let ws_hovered = self.hover_target == HitTarget::WorkspaceButton;
-        let ws_pressed = self.pressed_target == HitTarget::WorkspaceButton;
-        let ws_bg = if ws_pressed {
-            pal.bg_btn_pressed
-        } else if ws_hovered {
-            pal.bg_btn_hover
-        } else {
-            pal.bg_tab_idle
-        };
-        draw_round_box(
-            hdc,
-            ws_rc,
-            self.layout.scale(7),
-            ws_bg,
-            if ws_hovered {
-                pal.border_active
+        if ws_rc.right > ws_rc.left {
+            let ws_hovered = self.hover_target == HitTarget::WorkspaceButton;
+            let ws_pressed = self.pressed_target == HitTarget::WorkspaceButton;
+            let ws_bg = if ws_pressed {
+                pal.bg_btn_pressed
+            } else if ws_hovered {
+                pal.bg_btn_hover
             } else {
-                pal.border_subtle
-            },
-        );
-        let ws_name = self
-            .workspaces
-            .get(self.active_workspace_idx)
-            .map(|w| w.name.as_str())
-            .unwrap_or("Main");
-        let mut ws_txt_rc = RECT {
-            left: ws_rc.left + self.layout.scale(8),
-            top: ws_rc.top,
-            right: ws_rc.right - self.layout.scale(6),
-            bottom: ws_rc.bottom,
-        };
-        draw_text_line(
-            hdc,
-            &format!("{ws_name} ▾"),
-            &mut ws_txt_rc,
-            self.fonts.ui_font,
-            pal.text_primary,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
+                pal.bg_tab_idle
+            };
+            draw_round_box(
+                hdc,
+                ws_rc,
+                self.layout.scale(7),
+                ws_bg,
+                if ws_hovered {
+                    pal.border_active
+                } else {
+                    pal.border_subtle
+                },
+            );
+            let ws_name = self
+                .workspaces
+                .get(self.active_workspace_idx)
+                .map(|w| w.name.as_str())
+                .unwrap_or("Main");
+            let mut ws_txt_rc = RECT {
+                left: ws_rc.left + self.layout.scale(8),
+                top: ws_rc.top,
+                right: ws_rc.right - self.layout.scale(6),
+                bottom: ws_rc.bottom,
+            };
+            draw_text_line(
+                hdc,
+                &format!("{ws_name} ▾"),
+                &mut ws_txt_rc,
+                self.fonts.ui_font,
+                pal.text_primary,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
 
         let active_idx = self.tabs.active_index();
         let radius = self.layout.scale(10);
@@ -23389,33 +23387,34 @@ impl BrowserApp {
         };
 
         let draw_row_chrome = |row_rc: RECT, focused: bool, hovered: bool| {
-            if focused || hovered {
-                let row_bg = if focused {
-                    pal.bg_card
-                } else {
-                    lerp_color(pal.bg_canvas, pal.bg_btn_hover, 0.28)
-                };
-                draw_round_box_alpha(
-                    hdc,
-                    row_rc,
-                    self.layout.scale(8),
-                    row_bg,
-                    180,
-                    if focused {
-                        pal.accent
-                    } else {
-                        pal.border_subtle
-                    },
-                    if focused { 200 } else { 70 },
-                );
-            }
-            let div_rc = RECT {
-                left: row_rc.left + self.layout.scale(4),
-                top: row_rc.bottom - 1,
-                right: row_rc.right - self.layout.scale(4),
-                bottom: row_rc.bottom,
+            let row_bg = if focused {
+                pal.bg_card
+            } else if hovered {
+                lerp_color(pal.bg_card, pal.bg_btn_hover, 0.35)
+            } else {
+                pal.bg_card
             };
-            let _ = gdip::fill_rect_alpha(hdc, div_rc, pal.border_subtle, 85);
+            draw_round_box_alpha(
+                hdc,
+                row_rc,
+                self.layout.scale(12),
+                row_bg,
+                if focused || hovered { 215 } else { 150 },
+                if focused {
+                    pal.accent
+                } else if hovered {
+                    pal.border_active
+                } else {
+                    pal.border_subtle
+                },
+                if focused {
+                    210
+                } else if hovered {
+                    115
+                } else {
+                    55
+                },
+            );
             if focused {
                 let focus_bar = RECT {
                     left: row_rc.left + 1,
@@ -26955,6 +26954,10 @@ impl BrowserApp {
     }
 
     pub fn toggle_fullscreen(&mut self) {
+        self.set_fullscreen(!self.is_fullscreen);
+    }
+
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
         use windows::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         };
@@ -26962,8 +26965,11 @@ impl BrowserApp {
             GWL_STYLE, GetWindowLongW, HWND_TOP, SWP_FRAMECHANGED, SetWindowLongW,
             WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
         };
+        if self.is_fullscreen == fullscreen {
+            return;
+        }
         unsafe {
-            if !self.is_fullscreen {
+            if fullscreen {
                 let mut wr = RECT::default();
                 let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut wr);
                 self.pre_fullscreen_rect = wr;
@@ -32846,7 +32852,7 @@ impl BrowserApp {
             let _ = GetWindowRect(self.browser_menu_hwnd, &mut menu_rc);
         }
         let sub_x = (menu_rc.left - sub_w - mul_div(6, dpi, 96)).max(8);
-        let sub_y = menu_rc.top + pad_v + 5 * row_h - pad_v;
+        let sub_y = menu_rc.top + pad_v + 4 * row_h - pad_v;
         unsafe {
             let _ = SetWindowPos(
                 self.help_submenu_hwnd,
@@ -34072,10 +34078,7 @@ impl BrowserApp {
             ("History", "Ctrl+H"),
             ("Downloads", "Ctrl+J"),
             ("Settings", "Ctrl+,"),
-            ("Tab & Memory", "Ctrl+Shift+M"),
             ("Help", "›"),
-            ("Reader Mode", "Alt+R"),
-            ("Capture Screenshot", "Ctrl+Shift+S"),
             ("Split View", "Alt+V"),
         ];
 
@@ -34121,10 +34124,7 @@ impl BrowserApp {
                 1 => draw_icon_history(hdc, icon_rc, icon_col, icon_stroke),
                 2 => draw_icon_download(hdc, icon_rc, icon_col, icon_stroke),
                 3 => draw_icon_settings(hdc, icon_rc, icon_col, icon_stroke),
-                4 => draw_icon_search(hdc, icon_rc, icon_col, icon_stroke),
-                5 => draw_icon_help(hdc, icon_rc, icon_col, icon_stroke),
-                6 => draw_icon_info(hdc, icon_rc, icon_col, icon_stroke),
-                7 => draw_icon_star(hdc, icon_rc, icon_col, icon_stroke, false),
+                4 => draw_icon_help(hdc, icon_rc, icon_col, icon_stroke),
                 _ => draw_icon_tabs_rail(hdc, icon_rc, icon_col, icon_stroke),
             }
 

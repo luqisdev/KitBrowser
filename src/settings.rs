@@ -445,7 +445,7 @@ impl Default for BrowserSettings {
             auto_update_enabled: true,
             custom_engines: Vec::new(),
             dns_mode: DnsMode::System,
-            auto_park_delay: AutoParkDelay::Immediate,
+            auto_park_delay: AutoParkDelay::FifteenMinutes,
             custom_theme_colors: CustomThemeColors::default(),
             custom_download_dir: String::new(),
             never_park_hosts: Vec::new(),
@@ -1073,7 +1073,10 @@ mod tests {
         assert!(!store.effective().ask_where_to_save_each_download);
         assert_eq!(store.effective().theme, BrowserTheme::Graphite);
         assert_eq!(store.effective().animations, AnimationMode::System);
-        assert_eq!(store.effective().auto_park_delay, AutoParkDelay::Immediate);
+        assert_eq!(
+            store.effective().auto_park_delay,
+            AutoParkDelay::FifteenMinutes
+        );
 
         // Update all preferences and persist atomically
         let custom = BrowserSettings {
@@ -1139,7 +1142,7 @@ mod tests {
             auto_update_enabled: true,
             custom_engines: Vec::new(),
             dns_mode: DnsMode::System,
-            auto_park_delay: AutoParkDelay::Immediate,
+            auto_park_delay: AutoParkDelay::FifteenMinutes,
             custom_theme_colors: CustomThemeColors::default(),
             custom_download_dir: String::new(),
             never_park_hosts: Vec::new(),
