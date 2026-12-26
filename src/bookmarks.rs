@@ -1306,6 +1306,13 @@ pub fn detect_chromium_bookmark_paths() -> (Option<PathBuf>, Option<PathBuf>) {
     )
 }
 
+pub fn detect_brave_bookmark_path() -> Option<PathBuf> {
+    let local_app_data = std::env::var("LOCALAPPDATA").ok()?;
+    let brave = PathBuf::from(local_app_data)
+        .join("BraveSoftware\\Brave-Browser\\User Data\\Default\\Bookmarks");
+    brave.is_file().then_some(brave)
+}
+
 enum SimpleJson {
     Obj(Vec<(String, SimpleJson)>),
     Arr(Vec<SimpleJson>),

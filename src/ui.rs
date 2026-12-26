@@ -409,6 +409,14 @@ enum HitTarget {
     SettingsCustomThemeResetButton,
     SettingsDownloadDirChooseButton,
     SettingsDownloadDirResetButton,
+    SettingsExtImportFileButton,
+    SettingsExtImportDirButton,
+    SettingsExtStoreButton,
+    SettingsExtToggle(usize),
+    SettingsExtRemove(usize),
+    SettingsPrivImportBraveButton,
+    SettingsPrivImportPwCsvButton,
+    SettingsPrivClearPwButton,
     QrCloseButton,
     CommandPaletteItem(usize),
     CommandPaletteBackdrop,
@@ -436,6 +444,7 @@ enum HitTarget {
     SettingsRemoveCustomEngineButton(usize),
     ErrorSwitchSystemDnsButton,
     ToolbarUpdateButton,
+    ToolbarMediaButton,
     ToolbarDnsButton,
     DnsPopupCloseButton,
     DnsPopupToggleButton,
@@ -612,7 +621,7 @@ struct LayoutMetrics {
     st_panel_close_btn_rect: RECT,
     st_sidebar_rect: RECT,
     st_main_pane_rect: RECT,
-    st_cat_rects: [RECT; 8],
+    st_cat_rects: [RECT; 9],
     st_priv_chk_history_rect: RECT,
     st_priv_chk_cookies_rect: RECT,
     st_priv_chk_cache_rect: RECT,
@@ -640,6 +649,14 @@ struct LayoutMetrics {
     st_row_download_dir_rect: RECT,
     st_dl_dir_choose_btn_rect: RECT,
     st_dl_dir_reset_btn_rect: RECT,
+    st_ext_import_file_btn_rect: RECT,
+    st_ext_import_dir_btn_rect: RECT,
+    st_ext_store_btn_rect: RECT,
+    st_ext_toggle_rects: [RECT; 6],
+    st_ext_remove_rects: [RECT; 6],
+    st_priv_import_brave_btn_rect: RECT,
+    st_priv_import_pw_csv_btn_rect: RECT,
+    st_priv_clear_pw_btn_rect: RECT,
     qr_card_rect: RECT,
     qr_close_btn_rect: RECT,
     cmd_palette_card_rect: RECT,
@@ -660,6 +677,7 @@ struct LayoutMetrics {
     st_network_dns_switch_system_rect: RECT,
     error_dns_system_btn_rect: RECT,
     toolbar_update_btn_rect: RECT,
+    toolbar_media_btn_rect: RECT,
     toolbar_dns_btn_rect: RECT,
     dns_popup_rect: RECT,
     dns_popup_close_rect: RECT,
@@ -840,6 +858,8 @@ pub struct BrowserApp {
     layout: LayoutMetrics,
     pub tabs: TabManager,
     pub bookmarks: BookmarkStore,
+    pub extensions: crate::extensions::ExtensionStore,
+    pub passwords: crate::passwords::PasswordStore,
     pub browsing_history: BrowsingHistoryStore,
     pub downloads: DownloadStore,
     pub settings: SettingsStore,
@@ -1389,6 +1409,8 @@ impl BrowserApp {
             },
             tabs,
             bookmarks: BookmarkStore::new_unloaded(),
+            extensions: crate::extensions::ExtensionStore::new(),
+            passwords: crate::passwords::PasswordStore::new(),
             browsing_history: BrowsingHistoryStore::new_unloaded(),
             downloads: DownloadStore::new_unloaded(),
             settings,
@@ -1650,6 +1672,11 @@ impl BrowserApp {
         };
 
         unsafe {
+            #[link(name = "shell32")]
+            unsafe extern "system" {
+                fn DragAcceptFiles(hwnd: HWND, f_accept: i32);
+            }
+            DragAcceptFiles(hwnd, 1);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
             let _ = PostMessageW(Some(hwnd), WM_APP_WINDOW_READY, WPARAM(0), LPARAM(0));
@@ -1754,6 +1781,11 @@ impl BrowserApp {
         match msg {
             WM_APP_WINDOW_READY => {
                 app.on_window_ready();
+                LRESULT(0)
+            }
+            0x0233 => {
+                // WM_DROPFILES
+                app.handle_dropped_files(wparam);
                 LRESULT(0)
             }
             WM_APP_UPDATE_CHECK_DONE => {
@@ -3385,7 +3417,7 @@ impl BrowserApp {
                     ..
                 })
             );
-        let pill_right = if show_toolbar_update && width >= self.layout.scale(520) {
+        let mut media_anchor_left = if show_toolbar_update && width >= self.layout.scale(520) {
             let upd_w = self.layout.scale(76);
             let upd_right = self.layout.toolbar_dns_btn_rect.left - self.layout.scale(6);
             self.layout.toolbar_update_btn_rect = RECT {
@@ -3394,13 +3426,27 @@ impl BrowserApp {
                 right: upd_right,
                 bottom: btn_y + btn_size,
             };
-            (self.layout.toolbar_update_btn_rect.left - self.layout.scale(8))
-                .max(nav_x + self.layout.scale(76))
+            self.layout.toolbar_update_btn_rect.left
         } else {
             self.layout.toolbar_update_btn_rect = RECT::default();
-            (self.layout.toolbar_dns_btn_rect.left - self.layout.scale(8))
-                .max(nav_x + self.layout.scale(76))
+            self.layout.toolbar_dns_btn_rect.left
         };
+        let has_playing_audio = self.tabs.tabs().iter().any(|t| t.is_playing_audio);
+        if has_playing_audio && width >= self.layout.scale(560) {
+            let med_w = self.layout.scale(64);
+            let med_right = media_anchor_left - self.layout.scale(6);
+            self.layout.toolbar_media_btn_rect = RECT {
+                left: (med_right - med_w).max(nav_x + self.layout.scale(80)),
+                top: btn_y,
+                right: med_right,
+                bottom: btn_y + btn_size,
+            };
+            media_anchor_left = self.layout.toolbar_media_btn_rect.left;
+        } else {
+            self.layout.toolbar_media_btn_rect = RECT::default();
+        }
+        let pill_right =
+            (media_anchor_left - self.layout.scale(8)).max(nav_x + self.layout.scale(76));
         self.layout.address_pill_rect = RECT {
             left: nav_x,
             top: pill_y,
@@ -4101,9 +4147,9 @@ impl BrowserApp {
                 let usable_w =
                     (self.layout.st_sidebar_rect.right - self.layout.st_sidebar_rect.left).max(160);
                 let gap = self.layout.scale(5);
-                let pill_w = ((usable_w - gap * 7) / 8).max(28);
+                let pill_w = ((usable_w - gap * 8) / 9).max(24);
                 let mut cx = self.layout.st_sidebar_rect.left;
-                for i in 0..8 {
+                for i in 0..9 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: cx,
                         top: cat_top,
@@ -4130,7 +4176,7 @@ impl BrowserApp {
                 let cat_h = self.layout.scale(34);
                 let cat_gap = self.layout.scale(6);
                 let mut cy = self.layout.st_sidebar_rect.top + self.layout.scale(42);
-                for i in 0..8 {
+                for i in 0..9 {
                     self.layout.st_cat_rects[i] = RECT {
                         left: self.layout.st_sidebar_rect.left,
                         top: cy,
@@ -4267,7 +4313,7 @@ impl BrowserApp {
                     .entries()
                     .len()
                     .min(6) as i32;
-                total_h += self.layout.scale(230) + perms_cnt.max(1) * self.layout.scale(34);
+                total_h += self.layout.scale(330) + perms_cnt.max(1) * self.layout.scale(34);
             }
             if effective_extra == Some(6) {
                 // 3 group headers + 18 compact shortcut rows
@@ -4275,6 +4321,10 @@ impl BrowserApp {
             }
             if effective_extra == Some(7) {
                 total_h += sec_h + row_h * 2 + row_gap * 2;
+            }
+            if effective_extra == Some(8) {
+                let ext_cnt = self.extensions.extensions().len().min(6) as i32;
+                total_h += sec_h + self.layout.scale(96) + ext_cnt.max(1) * self.layout.scale(54);
             }
             let view_h = (list_bottom - list_top).max(60);
             self.layout.st_max_scroll = (total_h - view_h).max(0);
@@ -4654,6 +4704,9 @@ impl BrowserApp {
             }
 
             self.layout.st_priv_perm_revoke_rects.clear();
+            self.layout.st_priv_import_brave_btn_rect = RECT::default();
+            self.layout.st_priv_import_pw_csv_btn_rect = RECT::default();
+            self.layout.st_priv_clear_pw_btn_rect = RECT::default();
             if effective_extra == Some(4) {
                 let b_h = self.layout.scale(30);
                 let b_y = list_top - scroll + self.layout.scale(34);
@@ -4711,6 +4764,35 @@ impl BrowserApp {
                     .borrow()
                     .entries()
                     .len();
+                let imp_y = perms_y
+                    + (perms_count.clamp(1, 6) as i32) * self.layout.scale(34)
+                    + self.layout.scale(34);
+                self.layout.st_priv_import_brave_btn_rect = RECT {
+                    left: mp.left + 12,
+                    top: imp_y,
+                    right: (mp.left + 12 + self.layout.scale(208)).min(mp.right),
+                    bottom: imp_y + b_h,
+                };
+                self.layout.st_priv_import_pw_csv_btn_rect = RECT {
+                    left: self.layout.st_priv_import_brave_btn_rect.right + 8,
+                    top: imp_y,
+                    right: (self.layout.st_priv_import_brave_btn_rect.right
+                        + 8
+                        + self.layout.scale(156))
+                    .min(mp.right),
+                    bottom: imp_y + b_h,
+                };
+                self.layout.st_priv_clear_pw_btn_rect = RECT {
+                    left: self.layout.st_priv_import_pw_csv_btn_rect.right + 8,
+                    top: imp_y,
+                    right: (self.layout.st_priv_import_pw_csv_btn_rect.right
+                        + 8
+                        + self.layout.scale(116))
+                    .min(mp.right),
+                    bottom: imp_y + b_h,
+                };
+                self.passwords
+                    .ensure_loaded(&self._profile_guard.user_data_folder);
                 for i in 0..perms_count.min(6) {
                     let ry = perms_y + (i as i32) * self.layout.scale(34);
                     self.layout.st_priv_perm_revoke_rects.push((
@@ -4732,6 +4814,7 @@ impl BrowserApp {
                 self.layout.st_priv_blocker_btn_rect = RECT::default();
                 self.layout.st_priv_reset_perms_btn_rect = RECT::default();
             }
+
             if effective_extra == Some(5) {
                 let b_h = self.layout.scale(32);
                 let y1 = list_top + self.layout.scale(48);
@@ -4816,6 +4899,11 @@ impl BrowserApp {
             self.layout.st_network_dns_cloudflare_rect = RECT::default();
             self.layout.st_network_dns_retry_rect = RECT::default();
             self.layout.st_network_dns_switch_system_rect = RECT::default();
+            self.layout.st_ext_import_file_btn_rect = RECT::default();
+            self.layout.st_ext_import_dir_btn_rect = RECT::default();
+            self.layout.st_ext_store_btn_rect = RECT::default();
+            self.layout.st_ext_toggle_rects = [RECT::default(); 6];
+            self.layout.st_ext_remove_rects = [RECT::default(); 6];
             if effective_extra == Some(7) {
                 let ny = list_top - scroll
                     + self.settings_content_slide_px()
@@ -4859,6 +4947,66 @@ impl BrowserApp {
                     };
                 }
             }
+            if effective_extra == Some(8) {
+                self.extensions
+                    .ensure_loaded(&self._profile_guard.user_data_folder);
+                let ey = list_top - scroll
+                    + self.settings_content_slide_px()
+                    + self.layout.scale(8)
+                    + sec_h;
+                let bw1 = self.layout.scale(152);
+                let bw2 = self.layout.scale(158);
+                let bw3 = self.layout.scale(148);
+                let bh = self.layout.scale(30);
+                self.layout.st_ext_import_file_btn_rect = RECT {
+                    left: mp.left,
+                    top: ey,
+                    right: (mp.left + bw1).min(mp.right),
+                    bottom: ey + bh,
+                };
+                self.layout.st_ext_import_dir_btn_rect = RECT {
+                    left: self.layout.st_ext_import_file_btn_rect.right + self.layout.scale(8),
+                    top: ey,
+                    right: (self.layout.st_ext_import_file_btn_rect.right
+                        + self.layout.scale(8)
+                        + bw2)
+                        .min(mp.right),
+                    bottom: ey + bh,
+                };
+                if !narrow {
+                    self.layout.st_ext_store_btn_rect = RECT {
+                        left: self.layout.st_ext_import_dir_btn_rect.right + self.layout.scale(8),
+                        top: ey,
+                        right: (self.layout.st_ext_import_dir_btn_rect.right
+                            + self.layout.scale(8)
+                            + bw3)
+                            .min(mp.right),
+                        bottom: ey + bh,
+                    };
+                }
+                let mut row_y = ey + bh + self.layout.scale(40);
+                let erow_h = self.layout.scale(48);
+                let tog_w = self.layout.scale(66);
+                let rem_w = self.layout.scale(68);
+                for i in 0..self.extensions.extensions().len().min(6) {
+                    let rem_l = mp.right - rem_w - self.layout.scale(8);
+                    let tog_l = rem_l - tog_w - self.layout.scale(6);
+                    let btn_y = row_y + (erow_h - self.layout.scale(26)) / 2;
+                    self.layout.st_ext_toggle_rects[i] = RECT {
+                        left: tog_l,
+                        top: btn_y,
+                        right: tog_l + tog_w,
+                        bottom: btn_y + self.layout.scale(26),
+                    };
+                    self.layout.st_ext_remove_rects[i] = RECT {
+                        left: rem_l,
+                        top: btn_y,
+                        right: rem_l + rem_w,
+                        bottom: btn_y + self.layout.scale(26),
+                    };
+                    row_y += erow_h + self.layout.scale(6);
+                }
+            }
 
             if searching && !show_appearance && !show_startup && !show_engine && !show_download {
                 let clear_btn_w = self.layout.scale(136);
@@ -4877,7 +5025,7 @@ impl BrowserApp {
             self.layout.st_panel_close_btn_rect = RECT::default();
             self.layout.st_sidebar_rect = RECT::default();
             self.layout.st_main_pane_rect = RECT::default();
-            self.layout.st_cat_rects = [RECT::default(); 8];
+            self.layout.st_cat_rects = [RECT::default(); 9];
             self.layout.st_row_theme_rect = RECT::default();
             self.layout.st_theme_graphite_btn_rect = RECT::default();
             self.layout.st_theme_midnight_btn_rect = RECT::default();
@@ -8138,6 +8286,10 @@ impl BrowserApp {
                 "keyboard shortcuts hotkeys navigation tabs full screen print",
             ),
             (7usize, "network proxy gateway browser proxy dns"),
+            (
+                8usize,
+                "extensions userscript chrome converter store plugins",
+            ),
         ];
         extras
             .into_iter()
@@ -11536,6 +11688,24 @@ impl BrowserApp {
                             }
                             tab.visual_state = TabVisualState::Ready;
                             tab.is_parked = false;
+                            if !self.is_private {
+                                let ext_js = {
+                                    self.extensions
+                                        .ensure_loaded(&self._profile_guard.user_data_folder);
+                                    self.extensions.build_injection_script_for_url(&uri)
+                                };
+                                if let Some(js) = ext_js {
+                                    let _ = self.webview_host.execute_script_on_active(&js);
+                                }
+                                let pw_js = {
+                                    self.passwords
+                                        .ensure_loaded(&self._profile_guard.user_data_folder);
+                                    self.passwords.build_autofill_script_for_url(&uri)
+                                };
+                                if let Some(js) = pw_js {
+                                    let _ = self.webview_host.execute_script_on_active(&js);
+                                }
+                            }
                         } else if is_download_handoff {
                             tab.pending_url = None;
                             tab.failed_url = None;
@@ -12646,6 +12816,11 @@ impl BrowserApp {
         if pt_in_rect(self.layout.toolbar_update_btn_rect, pt) {
             return HitTarget::ToolbarUpdateButton;
         }
+        if self.layout.toolbar_media_btn_rect.right > self.layout.toolbar_media_btn_rect.left
+            && pt_in_rect(self.layout.toolbar_media_btn_rect, pt)
+        {
+            return HitTarget::ToolbarMediaButton;
+        }
         if pt_in_rect(self.layout.toolbar_dns_btn_rect, pt) {
             return HitTarget::ToolbarDnsButton;
         }
@@ -12908,6 +13083,32 @@ impl BrowserApp {
             }
             if pt_in_rect(self.layout.st_dl_dir_reset_btn_rect, pt) {
                 return HitTarget::SettingsDownloadDirResetButton;
+            }
+            if pt_in_rect(self.layout.st_ext_import_file_btn_rect, pt) {
+                return HitTarget::SettingsExtImportFileButton;
+            }
+            if pt_in_rect(self.layout.st_ext_import_dir_btn_rect, pt) {
+                return HitTarget::SettingsExtImportDirButton;
+            }
+            if pt_in_rect(self.layout.st_ext_store_btn_rect, pt) {
+                return HitTarget::SettingsExtStoreButton;
+            }
+            for i in 0..6 {
+                if pt_in_rect(self.layout.st_ext_toggle_rects[i], pt) {
+                    return HitTarget::SettingsExtToggle(i);
+                }
+                if pt_in_rect(self.layout.st_ext_remove_rects[i], pt) {
+                    return HitTarget::SettingsExtRemove(i);
+                }
+            }
+            if pt_in_rect(self.layout.st_priv_import_brave_btn_rect, pt) {
+                return HitTarget::SettingsPrivImportBraveButton;
+            }
+            if pt_in_rect(self.layout.st_priv_import_pw_csv_btn_rect, pt) {
+                return HitTarget::SettingsPrivImportPwCsvButton;
+            }
+            if pt_in_rect(self.layout.st_priv_clear_pw_btn_rect, pt) {
+                return HitTarget::SettingsPrivClearPwButton;
             }
             if pt_in_rect(self.layout.st_anim_system_btn_rect, pt) {
                 return HitTarget::SettingsAnimSystemButton;
@@ -13336,6 +13537,13 @@ impl BrowserApp {
                 20,
                 PCWSTR(site_awake_label.as_ptr()),
             );
+            let tr_label = pwstr_from_str("Translate page");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                site_awake_flags,
+                21,
+                PCWSTR(tr_label.as_ptr()),
+            );
             let is_tab_muted = self.tabs.get_tab(tab_id).is_some_and(|t| t.is_muted);
             let mute_label = pwstr_from_str(if is_tab_muted {
                 "Unmute tab"
@@ -13708,6 +13916,11 @@ impl BrowserApp {
                         self.toggle_never_park_site(url);
                     }
                 }
+                21 => {
+                    if let Some(ref url) = copyable_url {
+                        self.translate_url_in_new_tab(url);
+                    }
+                }
                 other => {
                     let id_usize = other as usize;
                     if let Some(&(_, target_gid)) =
@@ -14023,6 +14236,9 @@ impl BrowserApp {
                 }
                 HitTarget::ToolbarUpdateButton => {
                     self.handle_update_restart_or_retry();
+                }
+                HitTarget::ToolbarMediaButton => {
+                    self.toggle_global_media_playback();
                 }
                 HitTarget::ToolbarDnsButton => {
                     self.toggle_dns_popup();
@@ -14346,6 +14562,32 @@ impl BrowserApp {
                 HitTarget::SettingsDownloadDirResetButton => {
                     self.set_custom_download_dir("");
                 }
+                HitTarget::SettingsExtImportFileButton => {
+                    self.import_extension_from_file_dialog();
+                }
+                HitTarget::SettingsExtImportDirButton => {
+                    self.import_extension_from_folder_dialog();
+                }
+                HitTarget::SettingsExtStoreButton => {
+                    self.close_settings_panel();
+                    self.create_new_tab();
+                    self.navigate_active_tab("https://luqis.live/kite".to_string());
+                }
+                HitTarget::SettingsExtToggle(idx) => {
+                    self.toggle_extension_at(idx);
+                }
+                HitTarget::SettingsExtRemove(idx) => {
+                    self.remove_extension_at(idx);
+                }
+                HitTarget::SettingsPrivImportBraveButton => {
+                    self.import_from_brave_all();
+                }
+                HitTarget::SettingsPrivImportPwCsvButton => {
+                    self.import_passwords_csv_dialog();
+                }
+                HitTarget::SettingsPrivClearPwButton => {
+                    self.clear_saved_passwords();
+                }
                 HitTarget::SettingsAnimSystemButton => {
                     self.settings_focused_item = 5;
                     self.set_animations_preference(AnimationMode::System);
@@ -14514,6 +14756,14 @@ impl BrowserApp {
             | HitTarget::SettingsCustomThemeResetButton
             | HitTarget::SettingsDownloadDirChooseButton
             | HitTarget::SettingsDownloadDirResetButton
+            | HitTarget::SettingsExtImportFileButton
+            | HitTarget::SettingsExtImportDirButton
+            | HitTarget::SettingsExtStoreButton
+            | HitTarget::SettingsExtToggle(_)
+            | HitTarget::SettingsExtRemove(_)
+            | HitTarget::SettingsPrivImportBraveButton
+            | HitTarget::SettingsPrivImportPwCsvButton
+            | HitTarget::SettingsPrivClearPwButton
             | HitTarget::QrCloseButton
             | HitTarget::CommandPaletteItem(_)
             | HitTarget::SettingsAnimSystemButton
@@ -14533,6 +14783,7 @@ impl BrowserApp {
             | HitTarget::SettingsCheckUpdatesButton
             | HitTarget::SettingsOpenUpdateUrlButton
             | HitTarget::ToolbarUpdateButton
+            | HitTarget::ToolbarMediaButton
             | HitTarget::ToolbarDnsButton
             | HitTarget::DnsPopupCloseButton
             | HitTarget::DnsPopupToggleButton
@@ -14775,6 +15026,10 @@ impl BrowserApp {
             return true;
         }
         if ctrl_down && !shift_down && !alt_down {
+            if vk == b'O' as u16 || vk == VK_O.0 {
+                self.open_local_file_dialog();
+                return true;
+            }
             if vk == b'P' as u16 {
                 self.trigger_print();
                 return true;
@@ -20940,6 +21195,29 @@ impl BrowserApp {
             );
         }
 
+        if self.layout.toolbar_media_btn_rect.right > self.layout.toolbar_media_btn_rect.left {
+            let mrc = self.layout.toolbar_media_btn_rect;
+            let mhov = self.hover_target == HitTarget::ToolbarMediaButton;
+            let mprs = self.pressed_target == HitTarget::ToolbarMediaButton;
+            let mbg = if mprs {
+                pal.bg_btn_pressed
+            } else if mhov {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_tab_active
+            };
+            draw_round_box(hdc, mrc, self.layout.scale(9), mbg, pal.accent);
+            let mut mt_rc = mrc;
+            draw_text_line(
+                hdc,
+                "Media",
+                &mut mt_rc,
+                self.fonts.small_font,
+                pal.accent,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
         // One-click Update toolbar pill when an update is available or staged
         if self.layout.toolbar_update_btn_rect.right > self.layout.toolbar_update_btn_rect.left {
             let urc = self.layout.toolbar_update_btn_rect;
@@ -22752,6 +23030,7 @@ impl BrowserApp {
             "About KitBrowser",
             "Keyboard shortcuts",
             "Network",
+            "Extensions",
         ];
         for (i, label) in categories.iter().enumerate() {
             let cat_rc = self.layout.st_cat_rects[i];
@@ -24382,6 +24661,79 @@ impl BrowserApp {
                     }
                 }
             }
+
+            let imp_hdr_y = self.layout.st_priv_import_brave_btn_rect.top - self.layout.scale(26);
+            let mut imp_hdr_rc = RECT {
+                left: mp.left,
+                top: imp_hdr_y,
+                right: mp.right,
+                bottom: imp_hdr_y + self.layout.scale(22),
+            };
+            let pw_count = self.passwords.entries().len();
+            draw_text_line(
+                hdc,
+                &format!("Brave Import & Passwords ({pw_count} saved logins, DPAPI-encrypted)"),
+                &mut imp_hdr_rc,
+                self.fonts.ui_bold_font,
+                pal.text_primary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            for (rc, lbl, target) in [
+                (
+                    self.layout.st_priv_import_brave_btn_rect,
+                    "Import Brave (Bookmarks+History)",
+                    HitTarget::SettingsPrivImportBraveButton,
+                ),
+                (
+                    self.layout.st_priv_import_pw_csv_btn_rect,
+                    "Import Passwords (.csv)",
+                    HitTarget::SettingsPrivImportPwCsvButton,
+                ),
+                (
+                    self.layout.st_priv_clear_pw_btn_rect,
+                    "Clear Passwords",
+                    HitTarget::SettingsPrivClearPwButton,
+                ),
+            ] {
+                if rc.right <= rc.left {
+                    continue;
+                }
+                let hov = self.hover_target == target;
+                draw_round_box(
+                    hdc,
+                    rc,
+                    self.layout.scale(7),
+                    if hov {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_tab_idle
+                    },
+                    if hov { pal.accent } else { pal.border_subtle },
+                );
+                let mut tr = rc;
+                draw_text_line(
+                    hdc,
+                    lbl,
+                    &mut tr,
+                    self.fonts.small_font,
+                    if hov { pal.accent } else { pal.text_primary },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            let mut hint_rc = RECT {
+                left: mp.left + 12,
+                top: self.layout.st_priv_import_brave_btn_rect.bottom + self.layout.scale(6),
+                right: mp.right,
+                bottom: self.layout.st_priv_import_brave_btn_rect.bottom + self.layout.scale(26),
+            };
+            draw_text_line(
+                hdc,
+                "Tip: In Brave open brave://password-manager/settings -> Export passwords -> .csv",
+                &mut hint_rc,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
         }
 
         if effective_extra == Some(5) {
@@ -24880,6 +25232,192 @@ impl BrowserApp {
                     pal.text_primary,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
+            }
+        }
+        if effective_extra == Some(8) {
+            let list_top = self.layout.st_search_pill_rect.bottom + self.layout.scale(48);
+            let scroll = self
+                .settings_scroll_offset
+                .clamp(0, self.layout.st_max_scroll);
+            let ey = list_top - scroll + self.settings_content_slide_px() + self.layout.scale(8);
+            draw_section_hdr("Extensions & Converter", ey);
+            for (rc, lbl, target) in [
+                (
+                    self.layout.st_ext_import_file_btn_rect,
+                    "Import .user.js / .zip",
+                    HitTarget::SettingsExtImportFileButton,
+                ),
+                (
+                    self.layout.st_ext_import_dir_btn_rect,
+                    "Import Chrome Folder",
+                    HitTarget::SettingsExtImportDirButton,
+                ),
+                (
+                    self.layout.st_ext_store_btn_rect,
+                    "Store (luqis.live)",
+                    HitTarget::SettingsExtStoreButton,
+                ),
+            ] {
+                if rc.right <= rc.left {
+                    continue;
+                }
+                let hov = self.hover_target == target;
+                draw_round_box(
+                    hdc,
+                    rc,
+                    self.layout.scale(7),
+                    if hov {
+                        pal.bg_btn_hover
+                    } else {
+                        pal.bg_tab_idle
+                    },
+                    if hov { pal.accent } else { pal.border_subtle },
+                );
+                let mut tr = rc;
+                draw_text_line(
+                    hdc,
+                    lbl,
+                    &mut tr,
+                    self.fonts.small_font,
+                    if hov { pal.accent } else { pal.text_primary },
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+            let mp = self.layout.st_main_pane_rect;
+            let mut note_rc = RECT {
+                left: mp.left,
+                top: self.layout.st_ext_import_file_btn_rect.bottom + self.layout.scale(8),
+                right: mp.right,
+                bottom: self.layout.st_ext_import_file_btn_rect.bottom + self.layout.scale(30),
+            };
+            draw_text_line(
+                hdc,
+                "Converts .user.js scripts and page-level Chrome content_scripts (manifest.json).",
+                &mut note_rc,
+                self.fonts.small_font,
+                pal.text_secondary,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            let mut row_y = self.layout.st_ext_import_file_btn_rect.bottom + self.layout.scale(40);
+            let erow_h = self.layout.scale(48);
+            if self.extensions.extensions().is_empty() {
+                let mut empty_rc = RECT {
+                    left: mp.left,
+                    top: row_y,
+                    right: mp.right,
+                    bottom: row_y + self.layout.scale(32),
+                };
+                draw_text_line(
+                    hdc,
+                    "No extensions installed yet.",
+                    &mut empty_rc,
+                    self.fonts.small_font,
+                    pal.text_secondary,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            } else {
+                for (i, ext) in self.extensions.extensions().iter().take(6).enumerate() {
+                    let row_rc = RECT {
+                        left: mp.left,
+                        top: row_y,
+                        right: mp.right,
+                        bottom: row_y + erow_h,
+                    };
+                    draw_round_box(
+                        hdc,
+                        row_rc,
+                        self.layout.scale(8),
+                        pal.bg_card,
+                        pal.border_subtle,
+                    );
+                    let text_r = (self.layout.st_ext_toggle_rects[i].left - self.layout.scale(8))
+                        .max(row_rc.left + 80);
+                    let mut nrc = RECT {
+                        left: row_rc.left + self.layout.scale(12),
+                        top: row_rc.top + self.layout.scale(6),
+                        right: text_r,
+                        bottom: row_rc.top + self.layout.scale(24),
+                    };
+                    draw_text_line(
+                        hdc,
+                        &format!("{} (v{})", ext.name, ext.version),
+                        &mut nrc,
+                        self.fonts.ui_bold_font,
+                        pal.text_primary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let mut drc = RECT {
+                        left: row_rc.left + self.layout.scale(12),
+                        top: row_rc.top + self.layout.scale(24),
+                        right: text_r,
+                        bottom: row_rc.bottom - self.layout.scale(4),
+                    };
+                    draw_text_line(
+                        hdc,
+                        &ext.description,
+                        &mut drc,
+                        self.fonts.small_font,
+                        pal.text_secondary,
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    let trc = self.layout.st_ext_toggle_rects[i];
+                    let thov = self.hover_target == HitTarget::SettingsExtToggle(i);
+                    draw_round_box(
+                        hdc,
+                        trc,
+                        self.layout.scale(6),
+                        if ext.enabled {
+                            pal.accent
+                        } else {
+                            pal.bg_tab_idle
+                        },
+                        if thov { pal.accent } else { pal.border_subtle },
+                    );
+                    let mut ttxt = trc;
+                    draw_text_line(
+                        hdc,
+                        if ext.enabled { "On" } else { "Off" },
+                        &mut ttxt,
+                        self.fonts.small_font,
+                        if ext.enabled {
+                            pal.bg_canvas
+                        } else {
+                            pal.text_primary
+                        },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    let rrc = self.layout.st_ext_remove_rects[i];
+                    let rhov = self.hover_target == HitTarget::SettingsExtRemove(i);
+                    draw_round_box(
+                        hdc,
+                        rrc,
+                        self.layout.scale(6),
+                        if rhov {
+                            pal.bg_btn_hover
+                        } else {
+                            pal.bg_tab_idle
+                        },
+                        if rhov {
+                            pal.warn_nomatch
+                        } else {
+                            pal.border_subtle
+                        },
+                    );
+                    let mut rtxt = rrc;
+                    draw_text_line(
+                        hdc,
+                        "Remove",
+                        &mut rtxt,
+                        self.fonts.small_font,
+                        if rhov {
+                            pal.warn_nomatch
+                        } else {
+                            pal.text_primary
+                        },
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                    );
+                    row_y += erow_h + self.layout.scale(6);
+                }
             }
         }
         unsafe {
@@ -27591,6 +28129,309 @@ impl BrowserApp {
         }
     }
 
+    pub fn open_local_file_dialog(&mut self) {
+        if let Some(path) = pick_open_preview_file_dialog(self.hwnd) {
+            self.open_preview_file_path(&path, true);
+        }
+    }
+
+    fn open_preview_file_path(&mut self, path: &std::path::Path, reuse_if_blank: bool) {
+        let Some(file_url) = crate::url::path_to_file_url(path) else {
+            return;
+        };
+        let active_is_blank = reuse_if_blank
+            && self.tabs.active_tab().committed_url.is_none()
+            && self.tabs.active_tab().pending_url.is_none()
+            && !self.settings_panel_open;
+        if !active_is_blank {
+            self.create_new_tab();
+        }
+        self.navigate_active_tab(file_url);
+    }
+
+    pub fn handle_dropped_files(&mut self, wparam: WPARAM) {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn DragQueryFileW(hdrop: usize, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+            fn DragFinish(hdrop: usize);
+        }
+        let hdrop = wparam.0;
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+        let mut paths = Vec::new();
+        for i in 0..count.min(8) {
+            let len = unsafe { DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0) };
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let copied = unsafe { DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) };
+            if copied > 0 {
+                let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                paths.push(std::path::PathBuf::from(s));
+            }
+        }
+        unsafe { DragFinish(hdrop) };
+        for (idx, p) in paths.iter().enumerate() {
+            self.open_preview_file_path(p, idx == 0);
+        }
+    }
+
+    pub fn toggle_global_media_playback(&mut self) {
+        let target_id = self
+            .tabs
+            .tabs()
+            .iter()
+            .find(|t| t.is_playing_audio)
+            .map(|t| t.id)
+            .unwrap_or_else(|| self.tabs.active_tab_id());
+        let _ = self.webview_host.toggle_tab_media_playback(target_id);
+    }
+
+    pub fn translate_url_in_new_tab(&mut self, url: &str) {
+        let tl = unsafe {
+            let lang = windows::Win32::Globalization::GetUserDefaultUILanguage();
+            if (lang & 0x3FF) == 0x1F { "tr" } else { "en" }
+        };
+        let enc = crate::url::encode_query_component(url);
+        let target = format!("https://translate.google.com/translate?sl=auto&tl={tl}&u={enc}");
+        self.create_new_tab();
+        self.navigate_active_tab(target);
+    }
+
+    pub fn translate_current_page(&mut self) {
+        let Some(url) = self
+            .tabs
+            .active_tab()
+            .copyable_http_url()
+            .map(str::to_string)
+        else {
+            return;
+        };
+        self.translate_url_in_new_tab(&url);
+    }
+
+    pub fn import_extension_from_file_dialog(&mut self) {
+        let Some(path) = pick_file_dialog_with_filter(
+            self.hwnd,
+            false,
+            "Extensions (*.user.js;*.js;*.zip)\0*.user.js;*.js;*.zip\0All Files (*.*)\0*.*\0\0",
+            "js\0",
+            "",
+        ) else {
+            return;
+        };
+        let ext_res = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+        {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "kitbw_ext_zip_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0)
+            ));
+            let _ = std::fs::create_dir_all(&tmp_dir);
+            let ps_script = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                path.to_string_lossy().replace('\'', "''"),
+                tmp_dir.to_string_lossy().replace('\'', "''")
+            );
+            let ok = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .status()
+                .is_ok_and(|s| s.success());
+            let res = if ok {
+                let target_dir = if tmp_dir.join("manifest.json").is_file() {
+                    tmp_dir.clone()
+                } else {
+                    std::fs::read_dir(&tmp_dir)
+                        .ok()
+                        .and_then(|rd| {
+                            rd.filter_map(Result::ok)
+                                .map(|e| e.path())
+                                .find(|p| p.is_dir() && p.join("manifest.json").is_file())
+                        })
+                        .unwrap_or_else(|| tmp_dir.clone())
+                };
+                crate::extensions::convert_chrome_extension_dir(&target_dir)
+            } else {
+                Err("Failed to extract ZIP archive.".to_string())
+            };
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            res
+        } else {
+            let fallback = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Userscript");
+            match std::fs::read_to_string(&path) {
+                Ok(raw) => crate::extensions::convert_userscript(&raw, fallback),
+                Err(e) => Err(format!("Failed to read file: {e}")),
+            }
+        };
+        self.finish_extension_import(ext_res);
+    }
+
+    pub fn import_extension_from_folder_dialog(&mut self) {
+        let Some(dir) = pick_folder_dialog(self.hwnd) else {
+            return;
+        };
+        let res = crate::extensions::convert_chrome_extension_dir(&dir);
+        self.finish_extension_import(res);
+    }
+
+    fn finish_extension_import(
+        &mut self,
+        res: Result<crate::extensions::InstalledExtension, String>,
+    ) {
+        match res {
+            Ok(ext) => {
+                let name = ext.name.clone();
+                match self
+                    .extensions
+                    .install_or_replace(&self._profile_guard.user_data_folder, ext)
+                {
+                    Ok(()) => {
+                        self.settings_status_message =
+                            Some((format!("Extension installed: {name}"), false));
+                    }
+                    Err(e) => {
+                        self.settings_status_message = Some((e, true));
+                    }
+                }
+            }
+            Err(e) => {
+                self.settings_status_message = Some((e, true));
+            }
+        }
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn toggle_extension_at(&mut self, idx: usize) {
+        self.extensions
+            .ensure_loaded(&self._profile_guard.user_data_folder);
+        if let Some(id) = self.extensions.extensions().get(idx).map(|e| e.id.clone()) {
+            match self
+                .extensions
+                .toggle_enabled(&self._profile_guard.user_data_folder, &id)
+            {
+                Ok(state) => {
+                    self.settings_status_message = Some((
+                        format!("Extension {}.", if state { "enabled" } else { "disabled" }),
+                        false,
+                    ));
+                }
+                Err(e) => self.settings_status_message = Some((e, true)),
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    pub fn remove_extension_at(&mut self, idx: usize) {
+        self.extensions
+            .ensure_loaded(&self._profile_guard.user_data_folder);
+        if let Some(id) = self.extensions.extensions().get(idx).map(|e| e.id.clone()) {
+            match self
+                .extensions
+                .remove(&self._profile_guard.user_data_folder, &id)
+            {
+                Ok(()) => {
+                    self.settings_status_message = Some(("Extension removed.".to_string(), false));
+                }
+                Err(e) => self.settings_status_message = Some((e, true)),
+            }
+            self.recompute_layout();
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    pub fn import_from_brave_all(&mut self) {
+        let mut bm_added = 0usize;
+        let mut hx_added = 0usize;
+        if let Some(bm_path) = crate::bookmarks::detect_brave_bookmark_path() {
+            self.ensure_bookmarks_loaded();
+            if let Ok(raw) = std::fs::read_to_string(&bm_path)
+                && let Ok(res) = self
+                    .bookmarks
+                    .import_bookmarks_chromium_json(&self._profile_guard.user_data_folder, &raw)
+            {
+                bm_added = res.imported_count;
+            }
+        }
+        if let Some(hx_path) = crate::browsing_history::detect_brave_history_path()
+            && let Ok(cnt) = self
+                .browsing_history
+                .import_chromium_history_sqlite(&self._profile_guard.user_data_folder, &hx_path)
+        {
+            hx_added = cnt;
+        }
+        self.settings_status_message = Some((
+            format!("Brave import: {bm_added} bookmarks, {hx_added} history entries imported."),
+            false,
+        ));
+        self.recompute_layout();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn import_passwords_csv_dialog(&mut self) {
+        let Some(path) = pick_file_dialog_with_filter(
+            self.hwnd,
+            false,
+            "Password Export (*.csv)\0*.csv\0All Files (*.*)\0*.*\0\0",
+            "csv\0",
+            "",
+        ) else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match self
+                .passwords
+                .import_csv(&self._profile_guard.user_data_folder, &raw)
+            {
+                Ok(cnt) => {
+                    self.settings_status_message = Some((
+                        format!("Imported {cnt} saved logins (DPAPI-encrypted)."),
+                        false,
+                    ));
+                }
+                Err(e) => self.settings_status_message = Some((e, true)),
+            },
+            Err(e) => {
+                self.settings_status_message = Some((format!("Failed to read CSV: {e}"), true));
+            }
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn clear_saved_passwords(&mut self) {
+        match self
+            .passwords
+            .clear_all(&self._profile_guard.user_data_folder)
+        {
+            Ok(()) => {
+                self.settings_status_message =
+                    Some(("Cleared all saved passwords.".to_string(), false));
+            }
+            Err(e) => self.settings_status_message = Some((e, true)),
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
     pub fn open_qr_popup_for_url(&mut self, url: &str) {
         self.bookmarks_panel_open = false;
         self.history_panel_open = false;
@@ -27635,21 +28476,27 @@ impl BrowserApp {
     }
 
     fn filtered_command_palette_items(&self) -> Vec<(&'static str, &'static str, usize)> {
-        let all: [(&'static str, &'static str, usize); 18] = [
+        let all: [(&'static str, &'static str, usize); 24] = [
             ("New Tab", "Ctrl+T", 0),
             ("New Private Window", "", 1),
+            ("Open File...", "Ctrl+O", 18),
             ("Split View", "Alt+V", 2),
             ("Reader Mode", "Alt+R", 3),
+            ("Translate Page", "", 20),
             ("Capture Screenshot", "Ctrl+Shift+S", 4),
             ("Copy Screenshot to Clipboard", "Ctrl+Alt+S", 17),
             ("Save Page As...", "Ctrl+S", 5),
             ("Show QR Code for Current URL", "", 6),
             ("Picture-in-Picture", "Alt+P", 16),
+            ("Play / Pause Media", "", 19),
             ("Bookmarks", "Ctrl+Shift+O", 7),
             ("History", "Ctrl+H", 8),
             ("Downloads", "Ctrl+J", 9),
             ("Tab & Memory", "Ctrl+Shift+M", 10),
             ("Settings", "Ctrl+,", 11),
+            ("Manage Extensions", "", 21),
+            ("Import from Brave (Bookmarks + History)", "", 22),
+            ("Import Passwords (.csv)", "", 23),
             ("Toggle Bookmarks Bar", "Ctrl+Shift+B", 12),
             ("Toggle Full Screen", "F11", 13),
             ("Developer Tools", "F12", 14),
@@ -27696,6 +28543,15 @@ impl BrowserApp {
             15 => self.view_page_source(),
             16 => self.toggle_picture_in_picture(),
             17 => self.copy_screenshot_to_clipboard(),
+            18 => self.open_local_file_dialog(),
+            19 => self.toggle_global_media_playback(),
+            20 => self.translate_current_page(),
+            21 => {
+                self.open_settings_panel();
+                self.select_settings_category(8);
+            }
+            22 => self.import_from_brave_all(),
+            23 => self.import_passwords_csv_dialog(),
             _ => {}
         }
     }
@@ -28066,6 +28922,32 @@ impl BrowserApp {
 }
 
 fn pick_html_file_dialog(owner: HWND, save: bool) -> Option<std::path::PathBuf> {
+    pick_file_dialog_with_filter(
+        owner,
+        save,
+        "HTML Bookmarks (*.html;*.htm)\0*.html;*.htm\0All Files (*.*)\0*.*\0\0",
+        "html\0",
+        "kitbw_bookmarks.html",
+    )
+}
+
+fn pick_open_preview_file_dialog(owner: HWND) -> Option<std::path::PathBuf> {
+    pick_file_dialog_with_filter(
+        owner,
+        false,
+        "Preview Files (*.pdf;*.png;*.jpg;*.webp;*.svg;*.txt;*.html)\0*.pdf;*.png;*.jpg;*.jpeg;*.webp;*.gif;*.svg;*.bmp;*.ico;*.txt;*.md;*.json;*.xml;*.html;*.htm;*.mp4;*.webm;*.mp3;*.wav;*.ogg\0PDF Documents (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0\0",
+        "pdf\0",
+        "",
+    )
+}
+
+fn pick_file_dialog_with_filter(
+    owner: HWND,
+    save: bool,
+    filter_str: &str,
+    def_ext_str: &str,
+    default_name: &str,
+) -> Option<std::path::PathBuf> {
     #[repr(C)]
     #[allow(non_snake_case, clippy::upper_case_acronyms)]
     struct OPENFILENAMEW {
@@ -28098,14 +28980,13 @@ fn pick_html_file_dialog(owner: HWND, save: bool) -> Option<std::path::PathBuf> 
         fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
         fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
     }
-    let filter: Vec<u16> = "HTML Bookmarks (*.html;*.htm)\0*.html;*.htm\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
-    let def_ext: Vec<u16> = "html\0".encode_utf16().collect();
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let def_ext: Vec<u16> = def_ext_str.encode_utf16().collect();
     let mut file_buf = vec![0u16; 1024];
-    if save {
-        let initial: Vec<u16> = "kitbw_bookmarks.html".encode_utf16().collect();
-        file_buf[..initial.len()].copy_from_slice(&initial);
+    if save && !default_name.is_empty() {
+        let initial: Vec<u16> = default_name.encode_utf16().collect();
+        let copy_len = initial.len().min(file_buf.len().saturating_sub(1));
+        file_buf[..copy_len].copy_from_slice(&initial[..copy_len]);
     }
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,

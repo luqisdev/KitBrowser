@@ -33,7 +33,7 @@
 
 ## Benchmarks & Tests (`v1.5.1`)
 
-- **Unit & Regression Tests:** `cargo test` passes **62/62 tests**; `test_session_login.py` passes **7/7** session checks (`env_create_count: 1`).
+- **Unit & Regression Tests:** `cargo test` passes **66/66 tests**; `test_session_login.py` passes **7/7** session checks (`env_create_count: 1`).
 - **Cold Blank Startup & Settings:** **0** attributable WebView2 processes.
 
 ### Live 4-Browser Memory Comparison (3-Run Medians, Windows x64)

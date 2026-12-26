@@ -6,6 +6,8 @@ mod bookmarks;
 mod browsing_history;
 mod dns;
 mod downloads;
+mod extensions;
+mod passwords;
 mod permissions;
 mod profile;
 mod qr;

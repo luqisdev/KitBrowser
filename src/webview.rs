@@ -767,6 +767,35 @@ return false;
         }
     }
 
+    pub fn execute_script(&self, js: &str) -> bool {
+        let script = pwstr_from_str(js);
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            self.webview
+                .ExecuteScript(PCWSTR(script.as_ptr()), &handler)
+                .is_ok()
+        }
+    }
+
+    pub fn toggle_media_playback(&self) -> bool {
+        let script = pwstr_from_str(
+            r#"(function(){
+var media=Array.prototype.slice.call(document.querySelectorAll('video,audio'));
+var playing=media.filter(function(m){return !m.paused && !m.ended;});
+if(playing.length>0){playing.forEach(function(m){try{m.pause();}catch(_){}});return true;}
+var first=media.find(function(m){return m.readyState>=1;})||media[0];
+if(first){try{var p=first.play();if(p&&p.catch)p.catch(function(){});return true;}catch(_){}}
+return false;
+})()"#,
+        );
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            self.webview
+                .ExecuteScript(PCWSTR(script.as_ptr()), &handler)
+                .is_ok()
+        }
+    }
+
     pub fn capture_preview_to_clipboard(&self, sink: &EventSink) -> bool {
         use webview2_com::CapturePreviewCompletedHandler;
         use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
@@ -1549,9 +1578,32 @@ impl WebViewHost {
         false
     }
 
+    pub fn toggle_tab_media_playback(&self, tab_id: TabId) -> bool {
+        if let Some(live) = self.live.as_ref()
+            && live.tab_id == tab_id
+        {
+            return live.toggle_media_playback();
+        }
+        if let Some((_, ret)) = self
+            .retained_controllers
+            .iter()
+            .find(|(_, r)| r.tab_id == tab_id)
+        {
+            return ret.toggle_media_playback();
+        }
+        false
+    }
+
     pub fn capture_active_screenshot_to_clipboard(&self, sink: &EventSink) -> bool {
         if let Some(live) = self.live.as_ref() {
             return live.capture_preview_to_clipboard(sink);
+        }
+        false
+    }
+
+    pub fn execute_script_on_active(&self, js: &str) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            return live.execute_script(js);
         }
         false
     }

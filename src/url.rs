@@ -51,6 +51,46 @@ pub fn format_custom_search_url(url_template: &str, query: &str) -> String {
     url_template.replace("{query}", &encoded)
 }
 
+pub fn is_safe_local_preview_file_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("file:///") {
+        return false;
+    }
+    let path_part = lower.split(['?', '#']).next().unwrap_or("");
+    const SAFE_EXTS: [&str; 20] = [
+        ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".ico", ".txt", ".md",
+        ".json", ".xml", ".html", ".htm", ".mp4", ".webm", ".mp3", ".wav", ".ogg",
+    ];
+    SAFE_EXTS.iter().any(|ext| path_part.ends_with(ext))
+}
+
+pub fn path_to_file_url(path: &std::path::Path) -> Option<String> {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/");
+    let encoded: String = clean
+        .chars()
+        .map(|c| match c {
+            ' ' => "%20".to_string(),
+            '#' => "%23".to_string(),
+            '?' => "%3F".to_string(),
+            '%' => "%25".to_string(),
+            _ => c.to_string(),
+        })
+        .collect();
+    let url = if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    };
+    if is_safe_local_preview_file_url(&url) {
+        Some(url)
+    } else {
+        None
+    }
+}
+
 pub fn classify_user_input_with_engines(
     raw: &str,
     prefer_search: bool,
@@ -88,6 +128,9 @@ pub fn classify_user_input_with_engines(
                     url: format!("{search_template}{}", encode_query_component(trimmed)),
                 };
             }
+            return NavigationAction::NavigateUrl(trimmed.to_string());
+        }
+        if lower_scheme == "file" && is_safe_local_preview_file_url(trimmed) {
             return NavigationAction::NavigateUrl(trimmed.to_string());
         }
         if !trimmed.contains(char::is_whitespace)
@@ -525,6 +568,30 @@ mod tests {
         assert_eq!(
             classify_user_input("view-source:file:///C:/secret.txt", false),
             NavigationAction::RejectedScheme("view-source".to_string())
+        );
+    }
+
+    #[test]
+    fn test_safe_local_preview_file_urls() {
+        assert_eq!(
+            classify_user_input("file:///C:/docs/manual.pdf", false),
+            NavigationAction::NavigateUrl("file:///C:/docs/manual.pdf".to_string())
+        );
+        assert_eq!(
+            classify_user_input("file:///C:/pics/photo.png", false),
+            NavigationAction::NavigateUrl("file:///C:/pics/photo.png".to_string())
+        );
+        assert_eq!(
+            classify_user_input("file:///C:/bin/app.exe", false),
+            NavigationAction::RejectedScheme("file".to_string())
+        );
+        assert_eq!(
+            path_to_file_url(std::path::Path::new(r"C:\docs\my file.pdf")),
+            Some("file:///C:/docs/my%20file.pdf".to_string())
+        );
+        assert_eq!(
+            path_to_file_url(std::path::Path::new(r"C:\bin\app.exe")),
+            None
         );
     }
 }

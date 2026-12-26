@@ -769,6 +769,163 @@ impl BrowsingHistoryStore {
         self.dirty = false;
         Ok(cleared_count)
     }
+
+    /// Imports up to 512 recent HTTP(S) visits from a Chromium/Brave/Edge `History` SQLite database
+    /// using Windows' built-in `winsqlite3.dll` on a temporary copy so open browsers don't block reading.
+    pub fn import_chromium_history_sqlite(
+        &mut self,
+        profile_dir: &Path,
+        history_path: &Path,
+    ) -> Result<usize, String> {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows_core::{PCWSTR, s};
+
+        if !history_path.is_file() {
+            return Err("Browser History database not found.".to_string());
+        }
+        let tmp_db = std::env::temp_dir().join(format!(
+            "kitbw_hist_imp_{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        fs::copy(history_path, &tmp_db)
+            .map_err(|e| format!("Failed to copy History database: {e}"))?;
+
+        let res = (|| -> Result<Vec<(String, String, u64)>, String> {
+            type FnOpenV2 =
+                unsafe extern "C" fn(*const u8, *mut *mut core::ffi::c_void, i32, *const u8) -> i32;
+            type FnPrepareV2 = unsafe extern "C" fn(
+                *mut core::ffi::c_void,
+                *const u8,
+                i32,
+                *mut *mut core::ffi::c_void,
+                *mut *const u8,
+            ) -> i32;
+            type FnStep = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+            type FnColText = unsafe extern "C" fn(*mut core::ffi::c_void, i32) -> *const u8;
+            type FnColInt64 = unsafe extern "C" fn(*mut core::ffi::c_void, i32) -> i64;
+            type FnFinalize = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+            type FnClose = unsafe extern "C" fn(*mut core::ffi::c_void) -> i32;
+
+            let dll_w: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
+            let hmod = unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }
+                .map_err(|e| format!("LoadLibraryW(winsqlite3.dll) failed: {e}"))?;
+            let open_v2: FnOpenV2 = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_open_v2"))
+                        .ok_or_else(|| "sqlite3_open_v2 missing".to_string())?,
+                )
+            };
+            let prepare_v2: FnPrepareV2 = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_prepare_v2"))
+                        .ok_or_else(|| "sqlite3_prepare_v2 missing".to_string())?,
+                )
+            };
+            let step: FnStep = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_step"))
+                        .ok_or_else(|| "sqlite3_step missing".to_string())?,
+                )
+            };
+            let col_text: FnColText = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_column_text"))
+                        .ok_or_else(|| "sqlite3_column_text missing".to_string())?,
+                )
+            };
+            let col_int64: FnColInt64 = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_column_int64"))
+                        .ok_or_else(|| "sqlite3_column_int64 missing".to_string())?,
+                )
+            };
+            let finalize: FnFinalize = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_finalize"))
+                        .ok_or_else(|| "sqlite3_finalize missing".to_string())?,
+                )
+            };
+            let close: FnClose = unsafe {
+                std::mem::transmute(
+                    GetProcAddress(hmod, s!("sqlite3_close"))
+                        .ok_or_else(|| "sqlite3_close missing".to_string())?,
+                )
+            };
+
+            let mut db_cstr = tmp_db.to_string_lossy().into_owned().into_bytes();
+            db_cstr.push(0);
+            let mut db: *mut core::ffi::c_void = std::ptr::null_mut();
+            let rc = unsafe { open_v2(db_cstr.as_ptr(), &raw mut db, 1, std::ptr::null()) };
+            if rc != 0 || db.is_null() {
+                if !db.is_null() {
+                    unsafe {
+                        close(db);
+                    }
+                }
+                return Err(format!("sqlite3_open_v2 failed ({rc})"));
+            }
+
+            let sql = b"SELECT url, title, last_visit_time FROM urls WHERE url LIKE 'http%' ORDER BY last_visit_time ASC LIMIT 512\0";
+            let mut stmt: *mut core::ffi::c_void = std::ptr::null_mut();
+            let prc =
+                unsafe { prepare_v2(db, sql.as_ptr(), -1, &raw mut stmt, std::ptr::null_mut()) };
+            let mut rows = Vec::new();
+            if prc == 0 && !stmt.is_null() {
+                while unsafe { step(stmt) } == 100 {
+                    let u_ptr = unsafe { col_text(stmt, 0) };
+                    let t_ptr = unsafe { col_text(stmt, 1) };
+                    let lvt = unsafe { col_int64(stmt, 2) };
+                    if !u_ptr.is_null() {
+                        let url = unsafe { std::ffi::CStr::from_ptr(u_ptr.cast()) }
+                            .to_string_lossy()
+                            .into_owned();
+                        let title = if t_ptr.is_null() {
+                            String::new()
+                        } else {
+                            unsafe { std::ffi::CStr::from_ptr(t_ptr.cast()) }
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        let unix_ms = ((lvt as u64) / 1000).saturating_sub(11_644_473_600_000);
+                        rows.push((url, title, unix_ms));
+                    }
+                }
+                unsafe {
+                    finalize(stmt);
+                }
+            }
+            unsafe {
+                close(db);
+            }
+            Ok(rows)
+        })();
+        let _ = fs::remove_file(&tmp_db);
+        let rows = res?;
+
+        let _ = self.ensure_loaded(profile_dir);
+        let mut imported = 0usize;
+        for (url, title, ts) in rows {
+            if self
+                .record_visit_in_memory(profile_dir, &url, &title, ts)
+                .is_ok()
+            {
+                imported += 1;
+            }
+        }
+        save_browsing_history_atomic(profile_dir, &self.entries)?;
+        self.dirty = false;
+        Ok(imported)
+    }
+}
+
+pub fn detect_brave_history_path() -> Option<PathBuf> {
+    let local_app_data = std::env::var("LOCALAPPDATA").ok()?;
+    let brave = PathBuf::from(local_app_data)
+        .join("BraveSoftware\\Brave-Browser\\User Data\\Default\\History");
+    brave.is_file().then_some(brave)
 }
 
 fn fnv1a_64(bytes: &[u8]) -> u64 {
