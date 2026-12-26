@@ -192,6 +192,10 @@ pub enum WebViewEvent {
         ok: bool,
         error: Option<String>,
     },
+    ScreenshotCopied {
+        ok: bool,
+        error: Option<String>,
+    },
     SplitControllerCreated {
         result: Result<ICoreWebView2Controller, String>,
     },
@@ -527,6 +531,23 @@ window.addEventListener('keydown', function(e) {
             return;
         }
     }
+    if ((!e.ctrlKey && !e.altKey && !e.shiftKey && k === 'F12') ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && (k === 'i' || k === 'I'))) {
+        if (window.chrome && window.chrome.webview) {
+            e.preventDefault();
+            e.stopPropagation();
+            window.chrome.webview.postMessage('KITBW_SHORTCUT_DEVTOOLS');
+            return;
+        }
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (k === 'u' || k === 'U')) {
+        if (window.chrome && window.chrome.webview) {
+            e.preventDefault();
+            e.stopPropagation();
+            window.chrome.webview.postMessage('KITBW_SHORTCUT_VIEW_SOURCE');
+            return;
+        }
+    }
     if ((e.ctrlKey || e.metaKey) && !e.altKey && (k === '+' || k === '=' || k === '-' || k === '_' || k === '0')) {
         if (window.chrome && window.chrome.webview) {
             e.preventDefault();
@@ -557,10 +578,65 @@ window.addEventListener('keydown', function(e) {
             window.chrome.webview.postMessage('KITBW_SHORTCUT_ESCAPE');
         }
     }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (k === 'p' || k === 'P')) {
+        if (window.chrome && window.chrome.webview) {
+            e.preventDefault();
+            e.stopPropagation();
+            window.chrome.webview.postMessage('KITBW_SHORTCUT_PIP');
+            return;
+        }
+    }
+    if ((e.ctrlKey || e.metaKey) && e.altKey && !e.shiftKey && (k === 's' || k === 'S')) {
+        if (window.chrome && window.chrome.webview) {
+            e.preventDefault();
+            e.stopPropagation();
+            window.chrome.webview.postMessage('KITBW_SHORTCUT_SCREENSHOT_CLIPBOARD');
+            return;
+        }
+    }
     if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'PageDown' || k === 'PageUp' || k === 'Home' || k === 'End' || k === ' ') {
         onUserScrollIntent();
     }
 }, false);
+
+// Link preview status bar pill on hover
+(function(){
+    var pill = null;
+    var lastUrl = '';
+    function ensurePill(){
+        if (pill && document.documentElement && document.documentElement.contains(pill)) return pill;
+        if (!document.documentElement) return null;
+        pill = document.createElement('div');
+        pill.id = '__kitbw_status_pill';
+        pill.style.cssText = 'position:fixed;left:6px;bottom:6px;z-index:2147483647;max-width:48vw;padding:3px 9px;border-radius:6px;background:rgba(20,22,30,0.92);color:#E6E8F0;border:1px solid rgba(255,255,255,0.12);font:12px/1.35 "Segoe UI",system-ui,sans-serif;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;box-shadow:0 2px 8px rgba(0,0,0,0.35);display:none;';
+        document.documentElement.appendChild(pill);
+        return pill;
+    }
+    function hidePill(){
+        if (pill) pill.style.display = 'none';
+        lastUrl = '';
+    }
+    document.addEventListener('mouseover', function(e){
+        var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+        var href = el && el.href ? el.href : '';
+        if (!href || href === lastUrl) {
+            if (!href) hidePill();
+            return;
+        }
+        var p = ensurePill();
+        if (!p) return;
+        lastUrl = href;
+        p.textContent = href;
+        p.style.display = 'block';
+    }, true);
+    document.addEventListener('mouseout', function(e){
+        if (!e.relatedTarget || !(e.relatedTarget.closest && e.relatedTarget.closest('a[href]'))) {
+            hidePill();
+        }
+    }, true);
+    document.addEventListener('mousedown', hidePill, true);
+    window.addEventListener('blur', hidePill);
+})();
 })();"#;
 
 impl LiveController {
@@ -669,6 +745,79 @@ document.documentElement.appendChild(ov);
         self.execute_script_fire_and_forget(script);
     }
 
+    pub fn open_devtools(&self) -> bool {
+        unsafe { self.webview.OpenDevToolsWindow().is_ok() }
+    }
+
+    pub fn toggle_picture_in_picture(&self) -> bool {
+        let script = pwstr_from_str(
+            r#"(function(){
+if(document.pictureInPictureElement){document.exitPictureInPicture().catch(function(){});return true;}
+var vids=Array.prototype.slice.call(document.querySelectorAll('video'));
+var v=vids.find(function(x){return !x.paused && !x.ended && x.readyState>=1;})||vids.find(function(x){return x.readyState>=1;})||vids[0];
+if(v && v.requestPictureInPicture){v.requestPictureInPicture().catch(function(){});return true;}
+return false;
+})()"#,
+        );
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe {
+            self.webview
+                .ExecuteScript(PCWSTR(script.as_ptr()), &handler)
+                .is_ok()
+        }
+    }
+
+    pub fn capture_preview_to_clipboard(&self, sink: &EventSink) -> bool {
+        use webview2_com::CapturePreviewCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::Com::STREAM_SEEK_SET;
+        use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+
+        let sink = Rc::clone(sink);
+        let Ok(stream) = (unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }) else {
+            sink(WebViewEvent::ScreenshotCopied {
+                ok: false,
+                error: Some("Could not allocate screenshot stream.".to_string()),
+            });
+            return false;
+        };
+        let stream_cb = stream.clone();
+        let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
+            match res {
+                Ok(()) => {
+                    unsafe {
+                        let _ = stream_cb.Seek(0, STREAM_SEEK_SET, None);
+                    }
+                    match copy_istream_png_to_clipboard(&stream_cb) {
+                        Ok(()) => sink(WebViewEvent::ScreenshotCopied {
+                            ok: true,
+                            error: None,
+                        }),
+                        Err(e) => sink(WebViewEvent::ScreenshotCopied {
+                            ok: false,
+                            error: Some(e),
+                        }),
+                    }
+                }
+                Err(e) => sink(WebViewEvent::ScreenshotCopied {
+                    ok: false,
+                    error: Some(format!("CapturePreview failed: {e}")),
+                }),
+            }
+            Ok(())
+        }));
+        unsafe {
+            self.webview
+                .CapturePreview(
+                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                    &stream,
+                    &handler,
+                )
+                .is_ok()
+        }
+    }
+
     pub fn capture_preview_to_png(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
         use webview2_com::CapturePreviewCompletedHandler;
         use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
@@ -687,7 +836,7 @@ document.documentElement.appendChild(ov);
             });
             return false;
         };
-        let path_cb = path.clone();
+        let path_cb = path;
         let stream_cb = stream.clone();
         let handler = CapturePreviewCompletedHandler::create(Box::new(move |res| {
             match res {
@@ -741,7 +890,7 @@ document.documentElement.appendChild(ov);
     }
 
     pub fn save_page_as_html(&self, path: std::path::PathBuf, sink: EventSink) -> bool {
-        let path_cb = path.clone();
+        let path_cb = path;
         let script =
             pwstr_from_str("document.documentElement ? document.documentElement.outerHTML : ''");
         let handler = ExecuteScriptCompletedHandler::create(Box::new(move |err, result| {
@@ -826,7 +975,7 @@ document.documentElement.appendChild(ov);
     }
 
     pub fn clear_site_data_for_origin(&self, origin: &str, sink: EventSink) -> bool {
-        clear_webview_site_data_for_origin(&self.webview, origin, sink)
+        clear_webview_site_data_for_origin(&self.webview, origin, &sink)
     }
 
     pub fn execute_script_fire_and_forget(&self, js: &str) {
@@ -1386,6 +1535,27 @@ impl WebViewHost {
         false
     }
 
+    pub fn open_active_devtools(&self) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            return live.open_devtools();
+        }
+        false
+    }
+
+    pub fn toggle_active_picture_in_picture(&self) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            return live.toggle_picture_in_picture();
+        }
+        false
+    }
+
+    pub fn capture_active_screenshot_to_clipboard(&self, sink: &EventSink) -> bool {
+        if let Some(live) = self.live.as_ref() {
+            return live.capture_preview_to_clipboard(sink);
+        }
+        false
+    }
+
     pub fn open_split_view(
         &mut self,
         hwnd: HWND,
@@ -1416,14 +1586,14 @@ impl WebViewHost {
         &mut self,
         bounds: RECT,
         controller: ICoreWebView2Controller,
-        sink: EventSink,
+        sink: &EventSink,
     ) -> Result<(), String> {
         let webview = unsafe {
             controller
                 .CoreWebView2()
                 .map_err(|e| format!("Split View CoreWebView2 failed: {e}"))?
         };
-        let sink_sc = Rc::clone(&sink);
+        let sink_sc = Rc::clone(sink);
         let sc_handler: ICoreWebView2SourceChangedEventHandler =
             SourceChangedEventHandler::create(Box::new(move |sender, _args| {
                 if let Some(wv) = sender {
@@ -1435,7 +1605,7 @@ impl WebViewHost {
         let mut sc_tok = 0i64;
         let _ = unsafe { webview.add_SourceChanged(&sc_handler, &mut sc_tok) };
 
-        let sink_tc = Rc::clone(&sink);
+        let sink_tc = Rc::clone(sink);
         let tc_handler: ICoreWebView2DocumentTitleChangedEventHandler =
             DocumentTitleChangedEventHandler::create(Box::new(move |sender, _args| {
                 if let Some(wv) = sender {
@@ -1447,11 +1617,11 @@ impl WebViewHost {
         let mut tc_tok = 0i64;
         let _ = unsafe { webview.add_DocumentTitleChanged(&tc_handler, &mut tc_tok) };
 
-        let nav_starting_token = register_nav_starting(&webview, 0, 0, Rc::clone(&sink))?;
-        let history_changed_token = register_history_changed(&webview, 0, 0, Rc::clone(&sink))?;
-        let nav_completed_token = register_nav_completed(&webview, 0, 0, Rc::clone(&sink))?;
-        let web_message_token = register_web_message_received(&webview, 0, 0, Rc::clone(&sink))?;
-        let new_window_token = register_new_window_requested(&webview, 0, 0, Rc::clone(&sink))?;
+        let nav_starting_token = register_nav_starting(&webview, 0, 0, Rc::clone(sink))?;
+        let history_changed_token = register_history_changed(&webview, 0, 0, Rc::clone(sink))?;
+        let nav_completed_token = register_nav_completed(&webview, 0, 0, Rc::clone(sink))?;
+        let web_message_token = register_web_message_received(&webview, 0, 0, Rc::clone(sink))?;
+        let new_window_token = register_new_window_requested(&webview, 0, 0, Rc::clone(sink))?;
         let web_resource_token = register_web_resource_requested(
             &webview,
             self.environment.as_ref(),
@@ -1459,7 +1629,7 @@ impl WebViewHost {
             0,
             Rc::clone(&self.blocker),
             Rc::clone(&self.active_page_url),
-            Rc::clone(&sink),
+            Rc::clone(sink),
         );
 
         let live = LiveController {
@@ -1709,7 +1879,7 @@ impl WebViewHost {
         self.pending_target = Some((tab_id, epoch, url));
 
         if let Some(env) = self.environment.clone() {
-            self.begin_create_controller(hwnd, &env, tab_id, epoch, sink, telemetry)?;
+            self.begin_create_controller(hwnd, &env, tab_id, epoch, &sink, telemetry)?;
             return Ok(());
         }
 
@@ -1804,7 +1974,8 @@ impl WebViewHost {
         self.last_parent_hwnd = hwnd;
 
         self.environment = Some(env.clone());
-        if let Err(err) = self.begin_create_controller(hwnd, &env, tab_id, epoch, sink, telemetry) {
+        if let Err(err) = self.begin_create_controller(hwnd, &env, tab_id, epoch, &sink, telemetry)
+        {
             self.pending_target = None;
             return Err((Some(tab_id), err));
         }
@@ -1817,14 +1988,14 @@ impl WebViewHost {
         env: &ICoreWebView2Environment,
         tab_id: TabId,
         epoch: u64,
-        sink: EventSink,
+        sink: &EventSink,
         telemetry: &TelemetryLogger,
     ) -> Result<(), String> {
         if self.controller_creating_for == Some((tab_id, epoch)) {
             return Ok(());
         }
         self.controller_creating_for = Some((tab_id, epoch));
-        let sink_clone = Rc::clone(&sink);
+        let sink_clone = Rc::clone(sink);
 
         telemetry.log_event(
             "controller_create_requested",
@@ -1865,7 +2036,7 @@ impl WebViewHost {
         active_epoch: u64,
         bounds: RECT,
         controller: ICoreWebView2Controller,
-        sink: EventSink,
+        sink: &EventSink,
         telemetry: &TelemetryLogger,
     ) -> Result<bool, String> {
         if self.controller_creating_for == Some((tab_id, epoch)) {
@@ -1917,18 +2088,18 @@ impl WebViewHost {
         // Preserve default security settings: we do not weaken web security, script/XSS filters, or sandbox defaults.
         if self.early_nav_dispatch {
             let nav_starting_token =
-                register_nav_starting(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_nav_starting(&webview, tab_id, epoch, Rc::clone(sink))?;
             let nav_completed_token =
-                register_nav_completed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_nav_completed(&webview, tab_id, epoch, Rc::clone(sink))?;
             let web_message_token =
-                register_web_message_received(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_web_message_received(&webview, tab_id, epoch, Rc::clone(sink))?;
             let new_window_token =
-                register_new_window_requested(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_new_window_requested(&webview, tab_id, epoch, Rc::clone(sink))?;
             let _perm_token = register_permission_requested(
                 &webview,
                 HWND::default(),
                 Rc::clone(&self.permissions),
-                Rc::clone(&sink),
+                Rc::clone(sink),
             );
             let download_starting_token = register_download_starting(
                 &webview,
@@ -1936,7 +2107,7 @@ impl WebViewHost {
                 epoch,
                 Rc::clone(&self.next_download_id),
                 Rc::clone(&self.active_downloads),
-                Rc::clone(&sink),
+                Rc::clone(sink),
             );
             let web_resource_token = register_web_resource_requested(
                 &webview,
@@ -1945,7 +2116,7 @@ impl WebViewHost {
                 epoch,
                 Rc::clone(&self.blocker),
                 Rc::clone(&self.active_page_url),
-                Rc::clone(&sink),
+                Rc::clone(sink),
             );
 
             if self.scroll_restore_enabled {
@@ -1992,13 +2163,13 @@ impl WebViewHost {
             }
 
             let source_changed_token =
-                register_source_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_source_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
             let history_changed_token =
-                register_history_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_history_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
             let title_changed_token =
-                register_title_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+                register_title_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
             let (audio_playing_token, muted_changed_token) =
-                register_audio_handlers(&webview, tab_id, epoch, Rc::clone(&sink));
+                register_audio_handlers(&webview, tab_id, epoch, sink);
 
             let active_find_seq = Rc::new(Cell::new(0u64));
             let (find_controller, find_options, find_active_match_token, find_match_count_token) =
@@ -2007,8 +2178,8 @@ impl WebViewHost {
                     &webview,
                     tab_id,
                     epoch,
-                    Rc::clone(&active_find_seq),
-                    Rc::clone(&sink),
+                    &active_find_seq,
+                    sink,
                 );
 
             let live = LiveController {
@@ -2042,26 +2213,24 @@ impl WebViewHost {
             return Ok(true);
         }
 
-        let nav_starting_token = register_nav_starting(&webview, tab_id, epoch, Rc::clone(&sink))?;
+        let nav_starting_token = register_nav_starting(&webview, tab_id, epoch, Rc::clone(sink))?;
         let source_changed_token =
-            register_source_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+            register_source_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
         let history_changed_token =
-            register_history_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
-        let title_changed_token =
-            register_title_changed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+            register_history_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
+        let title_changed_token = register_title_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
         let (audio_playing_token, muted_changed_token) =
-            register_audio_handlers(&webview, tab_id, epoch, Rc::clone(&sink));
-        let nav_completed_token =
-            register_nav_completed(&webview, tab_id, epoch, Rc::clone(&sink))?;
+            register_audio_handlers(&webview, tab_id, epoch, sink);
+        let nav_completed_token = register_nav_completed(&webview, tab_id, epoch, Rc::clone(sink))?;
         let web_message_token =
-            register_web_message_received(&webview, tab_id, epoch, Rc::clone(&sink))?;
+            register_web_message_received(&webview, tab_id, epoch, Rc::clone(sink))?;
         let new_window_token =
-            register_new_window_requested(&webview, tab_id, epoch, Rc::clone(&sink))?;
+            register_new_window_requested(&webview, tab_id, epoch, Rc::clone(sink))?;
         let _perm_token = register_permission_requested(
             &webview,
             HWND::default(),
             Rc::clone(&self.permissions),
-            Rc::clone(&sink),
+            Rc::clone(sink),
         );
         let download_starting_token = register_download_starting(
             &webview,
@@ -2069,7 +2238,7 @@ impl WebViewHost {
             epoch,
             Rc::clone(&self.next_download_id),
             Rc::clone(&self.active_downloads),
-            Rc::clone(&sink),
+            Rc::clone(sink),
         );
         let web_resource_token = register_web_resource_requested(
             &webview,
@@ -2078,7 +2247,7 @@ impl WebViewHost {
             epoch,
             Rc::clone(&self.blocker),
             Rc::clone(&self.active_page_url),
-            Rc::clone(&sink),
+            Rc::clone(sink),
         );
 
         if self.scroll_restore_enabled {
@@ -2101,8 +2270,8 @@ impl WebViewHost {
                 &webview,
                 tab_id,
                 epoch,
-                Rc::clone(&active_find_seq),
-                Rc::clone(&sink),
+                &active_find_seq,
+                sink,
             );
 
         let live = LiveController {
@@ -2165,8 +2334,8 @@ fn init_native_find(
     webview: &ICoreWebView2,
     tab_id: TabId,
     epoch: u64,
-    active_find_seq: Rc<Cell<u64>>,
-    sink: EventSink,
+    active_find_seq: &Rc<Cell<u64>>,
+    sink: &EventSink,
 ) -> (
     Option<ICoreWebView2Find>,
     Option<ICoreWebView2FindOptions>,
@@ -2193,8 +2362,8 @@ fn init_native_find(
         let _ = opts.SetShouldMatchWord(false);
     }
 
-    let sink_active = Rc::clone(&sink);
-    let seq_active = Rc::clone(&active_find_seq);
+    let sink_active = Rc::clone(sink);
+    let seq_active = Rc::clone(active_find_seq);
     let active_handler: ICoreWebView2FindActiveMatchIndexChangedEventHandler =
         FindActiveMatchIndexChangedEventHandler::create(Box::new(move |sender, _args| {
             let find_seq = seq_active.get();
@@ -2220,8 +2389,8 @@ fn init_native_find(
             .map(|()| active_token)
     };
 
-    let sink_count = Rc::clone(&sink);
-    let seq_count = Rc::clone(&active_find_seq);
+    let sink_count = Rc::clone(sink);
+    let seq_count = Rc::clone(active_find_seq);
     let count_handler: ICoreWebView2FindMatchCountChangedEventHandler =
         FindMatchCountChangedEventHandler::create(Box::new(move |sender, _args| {
             let find_seq = seq_count.get();
@@ -2466,13 +2635,13 @@ fn register_audio_handlers(
     webview: &ICoreWebView2,
     tab_id: TabId,
     epoch: u64,
-    sink: EventSink,
+    sink: &EventSink,
 ) -> (Option<i64>, Option<i64>) {
     let Ok(wv8) = webview.cast::<ICoreWebView2_8>() else {
         return (None, None);
     };
 
-    let sink_audio = Rc::clone(&sink);
+    let sink_audio = Rc::clone(sink);
     let audio_handler: ICoreWebView2IsDocumentPlayingAudioChangedEventHandler =
         IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender
@@ -2498,7 +2667,7 @@ fn register_audio_handlers(
             None
         };
 
-    let sink_mute = Rc::clone(&sink);
+    let sink_mute = Rc::clone(sink);
     let mute_handler: ICoreWebView2IsMutedChangedEventHandler =
         IsMutedChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender
@@ -3068,7 +3237,7 @@ fn extract_json_str(obj: &str, key: &str) -> Option<String> {
 fn clear_webview_site_data_for_origin(
     webview: &ICoreWebView2,
     origin: &str,
-    sink: EventSink,
+    sink: &EventSink,
 ) -> bool {
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 
@@ -3088,7 +3257,7 @@ fn clear_webview_site_data_for_origin(
         let cleared_cookies = Rc::clone(&cleared_cookies);
         let cookies_ok = Rc::clone(&cookies_ok);
         let storage_ok = Rc::clone(&storage_ok);
-        let sink = Rc::clone(&sink);
+        let sink = Rc::clone(sink);
         move || {
             let left = remaining.get().saturating_sub(1);
             remaining.set(left);
@@ -3119,7 +3288,7 @@ fn clear_webview_site_data_for_origin(
         let cleared_c = Rc::clone(&cleared_cookies);
         let c_ok = Rc::clone(&cookies_ok);
         let finish_c = maybe_finish.clone();
-        let host_match = target_host.clone();
+        let host_match = target_host;
         let wv_for_del = webview.clone();
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |res, json_str| {
@@ -3251,66 +3420,63 @@ impl WebViewHost {
         if let Some(anchor) = self.anchor_controller.borrow().as_ref()
             && let Ok(wv) = unsafe { anchor.CoreWebView2() }
         {
-            return clear_webview_site_data_for_origin(&wv, &origin, sink);
+            return clear_webview_site_data_for_origin(&wv, &origin, &sink);
         }
         let eph_slot = Rc::clone(&self.ephemeral_clear_controller);
         let is_private = self.is_private;
-        let run_on_env =
-            move |env: &ICoreWebView2Environment,
-                  parent_hwnd: HWND,
-                  origin: String,
-                  sink: EventSink,
-                  eph_slot: Rc<std::cell::RefCell<Option<ICoreWebView2Controller>>>|
-                  -> bool {
-                let sink_ctrl = Rc::clone(&sink);
-                let origin_ctrl = origin.clone();
-                let keep_env = env.clone();
-                let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                    move |res, controller| {
-                        let _keep_env_ref = &keep_env;
-                        if let (Ok(()), Some(ctrl)) = (res, controller) {
-                            let _ = unsafe { ctrl.SetIsVisible(false) };
-                            if let Ok(wv) = unsafe { ctrl.CoreWebView2() } {
-                                if let Some(old) = eph_slot.borrow_mut().replace(ctrl.clone()) {
-                                    unsafe {
-                                        let _ = old.Close();
-                                    }
-                                }
-                                if !clear_webview_site_data_for_origin(
-                                    &wv,
-                                    &origin_ctrl,
-                                    sink_ctrl.clone(),
-                                ) {
-                                    if let Some(c) = eph_slot.borrow_mut().take() {
-                                        unsafe {
-                                            let _ = c.Close();
-                                        }
-                                    }
-                                    sink_ctrl(WebViewEvent::SiteDataCleared {
-                                        origin: origin_ctrl.clone(),
-                                        cleared_cookies: 0,
-                                        storage_cleared: false,
-                                        ok: false,
-                                    });
-                                }
-                            } else {
+        let run_on_env = move |env: &ICoreWebView2Environment,
+                               parent_hwnd: HWND,
+                               origin: String,
+                               sink: EventSink,
+                               eph_slot: Rc<
+            std::cell::RefCell<Option<ICoreWebView2Controller>>,
+        >|
+              -> bool {
+            let sink_ctrl = Rc::clone(&sink);
+            let origin_ctrl = origin;
+            let keep_env = env.clone();
+            let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |res, controller| {
+                    let _keep_env_ref = &keep_env;
+                    if let (Ok(()), Some(ctrl)) = (res, controller) {
+                        let _ = unsafe { ctrl.SetIsVisible(false) };
+                        if let Ok(wv) = unsafe { ctrl.CoreWebView2() } {
+                            if let Some(old) = eph_slot.borrow_mut().replace(ctrl) {
                                 unsafe {
-                                    let _ = ctrl.Close();
+                                    let _ = old.Close();
                                 }
                             }
+                            if !clear_webview_site_data_for_origin(&wv, &origin_ctrl, &sink_ctrl) {
+                                if let Some(c) = eph_slot.borrow_mut().take() {
+                                    unsafe {
+                                        let _ = c.Close();
+                                    }
+                                }
+                                sink_ctrl(WebViewEvent::SiteDataCleared {
+                                    origin: origin_ctrl.clone(),
+                                    cleared_cookies: 0,
+                                    storage_cleared: false,
+                                    ok: false,
+                                });
+                            }
                         } else {
-                            sink_ctrl(WebViewEvent::SiteDataCleared {
-                                origin: origin_ctrl.clone(),
-                                cleared_cookies: 0,
-                                storage_cleared: false,
-                                ok: false,
-                            });
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
                         }
-                        Ok(())
-                    },
-                ));
-                create_controller_with_privacy(is_private, env, parent_hwnd, &handler).is_ok()
-            };
+                    } else {
+                        sink_ctrl(WebViewEvent::SiteDataCleared {
+                            origin: origin_ctrl.clone(),
+                            cleared_cookies: 0,
+                            storage_cleared: false,
+                            ok: false,
+                        });
+                    }
+                    Ok(())
+                },
+            ));
+            create_controller_with_privacy(is_private, env, parent_hwnd, &handler).is_ok()
+        };
 
         if let Some(env) = &self.environment {
             return run_on_env(env, parent_hwnd, origin, sink, eph_slot);
@@ -3356,4 +3522,74 @@ impl WebViewHost {
         }
         .is_ok()
     }
+}
+
+fn copy_istream_png_to_clipboard(
+    stream: &windows::Win32::System::Com::IStream,
+) -> Result<(), String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_core::s;
+
+    type FnCreateBitmapFromStream =
+        unsafe extern "system" fn(*mut std::ffi::c_void, *mut usize) -> i32;
+    type FnCreateHBitmapFromBitmap =
+        unsafe extern "system" fn(usize, *mut *mut std::ffi::c_void, u32) -> i32;
+    type FnDisposeImage = unsafe extern "system" fn(usize) -> i32;
+
+    let dll_w = pwstr_from_str("gdiplus.dll");
+    let hmod = unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }
+        .map_err(|e| format!("LoadLibraryW(gdiplus.dll) failed: {e}"))?;
+    let p_create = unsafe { GetProcAddress(hmod, s!("GdipCreateBitmapFromStream")) }
+        .ok_or_else(|| "GdipCreateBitmapFromStream missing".to_string())?;
+    let p_hbmp = unsafe { GetProcAddress(hmod, s!("GdipCreateHBITMAPFromBitmap")) }
+        .ok_or_else(|| "GdipCreateHBITMAPFromBitmap missing".to_string())?;
+    let p_disp = unsafe { GetProcAddress(hmod, s!("GdipDisposeImage")) }
+        .ok_or_else(|| "GdipDisposeImage missing".to_string())?;
+
+    let create_from_stream: FnCreateBitmapFromStream = unsafe { std::mem::transmute(p_create) };
+    let create_hbmp: FnCreateHBitmapFromBitmap = unsafe { std::mem::transmute(p_hbmp) };
+    let dispose_image: FnDisposeImage = unsafe { std::mem::transmute(p_disp) };
+
+    let mut gp_bmp: usize = 0;
+    let st1 = unsafe { create_from_stream(stream.as_raw(), &raw mut gp_bmp) };
+    if st1 != 0 || gp_bmp == 0 {
+        return Err(format!("GdipCreateBitmapFromStream failed ({st1})"));
+    }
+
+    let mut raw_hbmp: *mut std::ffi::c_void = std::ptr::null_mut();
+    let st2 = unsafe { create_hbmp(gp_bmp, &raw mut raw_hbmp, 0xFF00_0000) };
+    unsafe {
+        let _ = dispose_image(gp_bmp);
+    }
+    if st2 != 0 || raw_hbmp.is_null() {
+        return Err(format!("GdipCreateHBITMAPFromBitmap failed ({st2})"));
+    }
+    let hbmp = HBITMAP(raw_hbmp);
+
+    if unsafe { OpenClipboard(None) }.is_err() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+        return Err("OpenClipboard failed".to_string());
+    }
+    let mut result = Ok(());
+    if unsafe { EmptyClipboard() }.is_err() {
+        result = Err("EmptyClipboard failed".to_string());
+    } else if unsafe { SetClipboardData(2, Some(HANDLE(hbmp.0))) }.is_err() {
+        result = Err("SetClipboardData(CF_BITMAP) failed".to_string());
+    }
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    if result.is_err() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(hbmp.0));
+        }
+    }
+    result
 }

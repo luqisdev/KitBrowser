@@ -63,6 +63,22 @@ pub fn classify_user_input_with_engines(
         return NavigationAction::BlankNewTab;
     }
 
+    if let Some(inner) = trimmed
+        .strip_prefix("view-source:")
+        .or_else(|| trimmed.strip_prefix("VIEW-SOURCE:"))
+    {
+        let inner_trimmed = inner.trim();
+        let lower_inner = inner_trimmed.to_ascii_lowercase();
+        if (lower_inner.starts_with("http://") || lower_inner.starts_with("https://"))
+            && inner_trimmed
+                .split_once("://")
+                .is_some_and(|(_, r)| !r.trim().is_empty())
+        {
+            return NavigationAction::NavigateUrl(format!("view-source:{inner_trimmed}"));
+        }
+        return NavigationAction::RejectedScheme("view-source".to_string());
+    }
+
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let lower_scheme = scheme.to_ascii_lowercase();
         if lower_scheme == "http" || lower_scheme == "https" {
@@ -493,6 +509,22 @@ mod tests {
         assert_eq!(
             extract_search_query_from_url("https://github.com/luqisdev/KitBrowser"),
             None
+        );
+    }
+
+    #[test]
+    fn test_view_source_scheme_handling() {
+        assert_eq!(
+            classify_user_input("view-source:https://example.com/page", false),
+            NavigationAction::NavigateUrl("view-source:https://example.com/page".to_string())
+        );
+        assert_eq!(
+            classify_user_input("view-source:http://127.0.0.1:8080/", true),
+            NavigationAction::NavigateUrl("view-source:http://127.0.0.1:8080/".to_string())
+        );
+        assert_eq!(
+            classify_user_input("view-source:file:///C:/secret.txt", false),
+            NavigationAction::RejectedScheme("view-source".to_string())
         );
     }
 }

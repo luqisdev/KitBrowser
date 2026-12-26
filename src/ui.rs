@@ -6557,7 +6557,7 @@ impl BrowserApp {
             "Imported {} ({} duplicate, {} invalid skipped)",
             summary.imported_count, summary.duplicate_skipped, summary.invalid_skipped
         );
-        self.bookmark_status_message = Some((msg.clone(), false));
+        self.bookmark_status_message = Some((msg, false));
         self.telemetry.log_event(
             "bookmarks_html_imported",
             &format!(
@@ -7877,7 +7877,7 @@ impl BrowserApp {
         ok
     }
 
-    pub fn set_custom_download_dir(&mut self, dir: String) -> bool {
+    pub fn set_custom_download_dir(&mut self, dir: &str) -> bool {
         let mut candidate = self.settings.effective();
         candidate.custom_download_dir = dir.trim().to_string();
         let msg = if candidate.custom_download_dir.is_empty() {
@@ -7997,7 +7997,11 @@ impl BrowserApp {
         for tid in expired {
             self.auto_park_deadlines.remove(&tid);
             if tid != self.tabs.active_tab_id()
-                && !self.tabs.get_tab(tid).is_some_and(|t| t.keep_awake)
+                && !self.tabs.get_tab(tid).is_some_and(|t| {
+                    t.keep_awake
+                        || t.copyable_http_url()
+                            .is_some_and(|u| self.settings.effective().is_host_never_parked(u))
+                })
                 && self.webview_host.has_retained_controller(tid)
             {
                 let release_env = !self.webview_host.reuse_environment()
@@ -9688,8 +9692,8 @@ impl BrowserApp {
         tab_id: TabId,
         epoch: u64,
         download_id: u64,
-        uri: String,
-        default_result_path: String,
+        uri: &str,
+        default_result_path: &str,
         total_bytes: Option<u64>,
         operation: ICoreWebView2DownloadOperation,
         args: ICoreWebView2DownloadStartingEventArgs,
@@ -9721,7 +9725,7 @@ impl BrowserApp {
             self.sync_controls_with_active_tab(false);
         }
 
-        let suggested_name = derive_suggested_filename(&default_result_path, &uri);
+        let suggested_name = derive_suggested_filename(default_result_path, uri);
         let default_dir = self.default_downloads_dir.clone();
         let _ = std::fs::create_dir_all(&default_dir);
 
@@ -9733,7 +9737,7 @@ impl BrowserApp {
             self.downloads.insert_started_in_memory(
                 &self._profile_guard.user_data_folder,
                 download_id,
-                &uri,
+                uri,
                 &suggested_name,
                 &candidate_str,
                 DownloadStatus::PromptingSaveAs,
@@ -9764,7 +9768,7 @@ impl BrowserApp {
             ));
             self.open_downloads_panel();
             self.recompute_layout();
-            let fp = url_diagnostic_fingerprint(&uri);
+            let fp = url_diagnostic_fingerprint(uri);
             self.telemetry.log_event(
                 "download_starting_save_as_prompt",
                 &format!(
@@ -9812,7 +9816,7 @@ impl BrowserApp {
                 self.downloads.insert_started_in_memory(
                     &self._profile_guard.user_data_folder,
                     download_id,
-                    &uri,
+                    uri,
                     &validated_name,
                     &validated_str,
                     DownloadStatus::InProgress,
@@ -9835,7 +9839,7 @@ impl BrowserApp {
                     Some((format!("Downloading '{validated_name}'…"), false));
                 self.open_downloads_panel();
                 self.recompute_layout();
-                let fp = url_diagnostic_fingerprint(&uri);
+                let fp = url_diagnostic_fingerprint(uri);
                 self.telemetry.log_event(
                     "download_started",
                     &format!(
@@ -9858,7 +9862,7 @@ impl BrowserApp {
                 self.downloads.insert_started_in_memory(
                     &self._profile_guard.user_data_folder,
                     download_id,
-                    &uri,
+                    uri,
                     &final_name,
                     &final_path_str,
                     DownloadStatus::Interrupted,
@@ -10068,7 +10072,7 @@ impl BrowserApp {
         interrupt_reason: i32,
         bytes_received: u64,
         total_bytes: Option<u64>,
-        result_file_path: String,
+        result_file_path: &str,
         can_resume: bool,
     ) {
         let status = if state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED.0 {
@@ -10106,7 +10110,7 @@ impl BrowserApp {
             self.downloads.update_target_and_status(
                 download_id,
                 &cur_name,
-                &result_file_path,
+                result_file_path,
                 status,
             );
         }
@@ -10685,7 +10689,7 @@ impl BrowserApp {
         };
         self.tabs
             .active_tab_mut()
-            .set_error_for_url(attempted_url.clone(), err_msg);
+            .set_error_for_url(attempted_url.as_deref(), err_msg);
         if self.dns_popup_open {
             self.recompute_layout();
             self.sync_library_panel_popup();
@@ -10778,7 +10782,12 @@ impl BrowserApp {
         self.cancel_pending_scroll_restore("outgoing_tab_parked");
         self.invalidate_active_find_for_navigation_or_switch("outgoing_tab_parked");
         self.cancel_nav_stall_timeout();
-        let keep_awake = self.tabs.active_tab().keep_awake;
+        let tab_ref = self.tabs.active_tab();
+        let host_awake = tab_ref
+            .copyable_http_url()
+            .is_some_and(|u| self.settings.effective().is_host_never_parked(u));
+        let keep_awake =
+            tab_ref.keep_awake || (host_awake && self.webview_host.retained_controller_count() < 4);
         let auto_park_delay_secs = if !keep_awake {
             self.settings.effective().auto_park_delay.delay_secs()
         } else {
@@ -11293,7 +11302,7 @@ impl BrowserApp {
                                 active_epoch,
                                 self.layout.content_rect,
                                 controller,
-                                sink,
+                                &sink,
                                 &self.telemetry,
                             ) {
                                 if tab_id == active_id && epoch == active_epoch {
@@ -11548,7 +11557,7 @@ impl BrowserApp {
                             } else {
                                 format_web_error_message(web_error_status, attempted_url.as_deref())
                             };
-                            tab.set_error_for_url(attempted_url.clone(), err_msg);
+                            tab.set_error_for_url(attempted_url.as_deref(), err_msg);
                         }
                         self.can_go_back = tab.can_go_back();
                         self.can_go_forward = tab.can_go_forward();
@@ -11785,7 +11794,7 @@ impl BrowserApp {
                         continue;
                     }
                     if message == "KITBW_SHORTCUT_NEW_PRIVATE" {
-                        self.launch_private_window();
+                        Self::launch_private_window();
                         continue;
                     }
                     if message == "KITBW_SHORTCUT_FULLSCREEN" {
@@ -11842,6 +11851,22 @@ impl BrowserApp {
                     }
                     if message == "KITBW_SHORTCUT_MOVE_TAB_RIGHT" {
                         self.move_active_tab_by(1);
+                        continue;
+                    }
+                    if message == "KITBW_SHORTCUT_DEVTOOLS" {
+                        self.open_devtools();
+                        continue;
+                    }
+                    if message == "KITBW_SHORTCUT_VIEW_SOURCE" {
+                        self.view_page_source();
+                        continue;
+                    }
+                    if message == "KITBW_SHORTCUT_PIP" {
+                        self.toggle_picture_in_picture();
+                        continue;
+                    }
+                    if message == "KITBW_SHORTCUT_SCREENSHOT_CLIPBOARD" {
+                        self.copy_screenshot_to_clipboard();
                         continue;
                     }
                     if let Some(target_action) = message.strip_prefix("KITBW_NON_IDEMPOTENT_POST:")
@@ -12107,8 +12132,8 @@ impl BrowserApp {
                         tab_id,
                         epoch,
                         download_id,
-                        uri,
-                        default_result_path,
+                        &uri,
+                        &default_result_path,
                         total_bytes,
                         operation,
                         args,
@@ -12163,7 +12188,7 @@ impl BrowserApp {
                         interrupt_reason,
                         bytes_received,
                         total_bytes,
-                        result_file_path,
+                        &result_file_path,
                         can_resume,
                     );
                 }
@@ -12186,6 +12211,16 @@ impl BrowserApp {
                         );
                     }
                 }
+                WebViewEvent::ScreenshotCopied { ok, error } => {
+                    if ok {
+                        self.telemetry.log_event("screenshot_copied_clipboard", "");
+                    } else if let Some(err) = error {
+                        self.telemetry.log_event(
+                            "screenshot_copy_failed",
+                            &format!("\"error\":\"{}\"", err.replace('"', "\\\"")),
+                        );
+                    }
+                }
                 WebViewEvent::SplitControllerCreated { result } => {
                     if !self.split_view_active {
                         if let Ok(ctrl) = result {
@@ -12200,7 +12235,11 @@ impl BrowserApp {
                             let sink = self.event_sink();
                             if self
                                 .webview_host
-                                .attach_split_controller(self.layout.split_content_rect, ctrl, sink)
+                                .attach_split_controller(
+                                    self.layout.split_content_rect,
+                                    ctrl,
+                                    &sink,
+                                )
                                 .is_err()
                             {
                                 self.close_split_view();
@@ -13277,6 +13316,26 @@ impl BrowserApp {
                 11,
                 PCWSTR(awake_label.as_ptr()),
             );
+            let is_site_never_parked = copyable_url
+                .as_deref()
+                .is_some_and(|u| self.settings.effective().is_host_never_parked(u));
+            let site_awake_label = pwstr_from_str(if is_site_never_parked {
+                "Stop always keeping site awake"
+            } else {
+                "Always keep this site awake"
+            });
+            let site_awake_flags = windows::Win32::UI::WindowsAndMessaging::MF_STRING
+                | if copyable_url.is_some() {
+                    windows::Win32::UI::WindowsAndMessaging::MF_ENABLED
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::MF_GRAYED
+                };
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                site_awake_flags,
+                20,
+                PCWSTR(site_awake_label.as_ptr()),
+            );
             let is_tab_muted = self.tabs.get_tab(tab_id).is_some_and(|t| t.is_muted);
             let mute_label = pwstr_from_str(if is_tab_muted {
                 "Unmute tab"
@@ -13357,6 +13416,20 @@ impl BrowserApp {
                 open_priv_flags,
                 17,
                 PCWSTR(save_label.as_ptr()),
+            );
+            let src_label = pwstr_from_str("View page source");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                open_priv_flags,
+                19,
+                PCWSTR(src_label.as_ptr()),
+            );
+            let dev_label = pwstr_from_str("Developer Tools");
+            let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+                hmenu,
+                open_priv_flags,
+                18,
+                PCWSTR(dev_label.as_ptr()),
             );
             let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
                 hmenu,
@@ -13558,7 +13631,7 @@ impl BrowserApp {
                             .map(|g| g.title.clone())
                             .unwrap_or_default();
                         if let Some(new_name) = prompt_group_name_dialog(self.hwnd, &cur)
-                            && self.tabs.rename_group(gid, new_name)
+                            && self.tabs.rename_group(gid, &new_name)
                         {
                             self.schedule_session_save();
                             self.recompute_layout();
@@ -13610,11 +13683,30 @@ impl BrowserApp {
                 }
                 16 => {
                     if let Some(ref url) = copyable_url {
-                        self.open_qr_popup_for_url(url.clone());
+                        self.open_qr_popup_for_url(url);
                     }
                 }
                 17 => {
                     self.save_current_page();
+                }
+                18 => {
+                    if self.tabs.active_tab_id() != tab_id
+                        && let Some(pos) = self.tabs.tabs().iter().position(|t| t.id == tab_id)
+                    {
+                        self.switch_to_tab(pos);
+                    }
+                    self.open_devtools();
+                }
+                19 => {
+                    if let Some(ref url) = copyable_url {
+                        self.create_new_tab();
+                        self.navigate_active_tab(format!("view-source:{url}"));
+                    }
+                }
+                20 => {
+                    if let Some(ref url) = copyable_url {
+                        self.toggle_never_park_site(url);
+                    }
                 }
                 other => {
                     let id_usize = other as usize;
@@ -13676,7 +13768,7 @@ impl BrowserApp {
         }
     }
 
-    pub fn create_workspace(&mut self, name: String) {
+    pub fn create_workspace(&mut self, name: &str) {
         let clean = name.trim();
         let ws_name = if clean.is_empty() {
             format!("Workspace {}", self.next_workspace_id)
@@ -13716,7 +13808,7 @@ impl BrowserApp {
         }
     }
 
-    pub fn rename_active_workspace(&mut self, name: String) {
+    pub fn rename_active_workspace(&mut self, name: &str) {
         let clean = name.trim();
         if clean.is_empty() {
             return;
@@ -13985,7 +14077,7 @@ impl BrowserApp {
                     self.scroll_tab_strip_by(1);
                 }
                 HitTarget::NewTabButton => self.create_new_tab(),
-                HitTarget::NewPrivateTabButton => self.launch_private_window(),
+                HitTarget::NewPrivateTabButton => Self::launch_private_window(),
                 HitTarget::BackButton if self.can_go_back => self.go_back(),
                 HitTarget::ForwardButton if self.can_go_forward => self.go_forward(),
                 HitTarget::ReloadButton => self.reload_active_tab(),
@@ -14248,11 +14340,11 @@ impl BrowserApp {
                 }
                 HitTarget::SettingsDownloadDirChooseButton => {
                     if let Some(dir) = pick_folder_dialog(self.hwnd) {
-                        self.set_custom_download_dir(dir.to_string_lossy().into_owned());
+                        self.set_custom_download_dir(&dir.to_string_lossy());
                     }
                 }
                 HitTarget::SettingsDownloadDirResetButton => {
-                    self.set_custom_download_dir(String::new());
+                    self.set_custom_download_dir("");
                 }
                 HitTarget::SettingsAnimSystemButton => {
                     self.settings_focused_item = 5;
@@ -14691,6 +14783,10 @@ impl BrowserApp {
                 self.save_current_page();
                 return true;
             }
+            if vk == b'U' as u16 {
+                self.view_page_source();
+                return true;
+            }
             if vk == 0xBB || vk == 0x6B {
                 // Ctrl + '+' / '='
                 self.adjust_active_site_zoom(0.1, false);
@@ -14706,12 +14802,29 @@ impl BrowserApp {
                 return true;
             }
         }
+        if !ctrl_down && alt_down && !shift_down && vk == b'P' as u16 {
+            self.toggle_picture_in_picture();
+            return true;
+        }
+        if ctrl_down && alt_down && !shift_down && (vk == b'S' as u16 || vk == VK_S.0) {
+            self.copy_screenshot_to_clipboard();
+            return true;
+        }
         if !ctrl_down && !alt_down && !shift_down && vk == 0x7A {
             // F11 Full Screen
             self.toggle_fullscreen();
             return true;
         }
+        if !ctrl_down && !alt_down && !shift_down && vk == 0x7B {
+            // F12 Developer Tools
+            self.open_devtools();
+            return true;
+        }
         if ctrl_down && shift_down {
+            if vk == b'I' as u16 {
+                self.open_devtools();
+                return true;
+            }
             if vk == b'P' as u16 {
                 self.open_command_palette();
                 return true;
@@ -14741,7 +14854,7 @@ impl BrowserApp {
                 return true;
             }
             if vk == b'N' as u16 {
-                self.launch_private_window();
+                Self::launch_private_window();
                 return true;
             }
             if vk == b'T' as u16 {
@@ -18125,7 +18238,7 @@ impl BrowserApp {
                         let direct_action =
                             self.classify_edit_control_for_verification(ID_EDIT_ADDRESS);
                         let direct_https_preserved =
-                            direct_action == NavigationAction::NavigateUrl(direct_url.clone());
+                            direct_action == NavigationAction::NavigateUrl(direct_url);
 
                         self.telemetry.log_event(
                             "settings_verify_step_1_blank_and_search",
@@ -26366,7 +26479,7 @@ impl BrowserApp {
         );
     }
 
-    pub fn launch_private_window(&self) {
+    pub fn launch_private_window() {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe).arg("--private").spawn();
         }
@@ -26406,7 +26519,7 @@ impl BrowserApp {
         } else {
             format!("Cleared {}.", cleared_parts.join(", "))
         };
-        self.privacy_status_msg = Some((msg.clone(), false));
+        self.privacy_status_msg = Some((msg, false));
         self.telemetry.log_event(
             "browsing_data_cleared",
             &format!("\"items\":\"{}\"", cleared_parts.join(",")),
@@ -27409,15 +27522,84 @@ impl BrowserApp {
         }
     }
 
-    pub fn open_qr_popup_for_url(&mut self, url: String) {
+    pub fn open_devtools(&mut self) {
+        if self.tabs.active_tab().copyable_http_url().is_none() {
+            return;
+        }
+        let _ = self.webview_host.open_active_devtools();
+    }
+
+    pub fn view_page_source(&mut self) {
+        let Some(url) = self
+            .tabs
+            .active_tab()
+            .copyable_http_url()
+            .map(str::to_string)
+        else {
+            return;
+        };
+        if url.to_ascii_lowercase().starts_with("view-source:") {
+            return;
+        }
+        self.create_new_tab();
+        self.navigate_active_tab(format!("view-source:{url}"));
+    }
+
+    pub fn toggle_picture_in_picture(&mut self) {
+        if self.tabs.active_tab().copyable_http_url().is_none() {
+            return;
+        }
+        let _ = self.webview_host.toggle_active_picture_in_picture();
+    }
+
+    pub fn copy_screenshot_to_clipboard(&mut self) {
+        if self.tabs.active_tab().copyable_http_url().is_none() {
+            return;
+        }
+        let sink = self.event_sink();
+        let _ = self
+            .webview_host
+            .capture_active_screenshot_to_clipboard(&sink);
+    }
+
+    pub fn toggle_never_park_site(&mut self, url: &str) {
+        let Some(host) = crate::settings::extract_host_lower(url) else {
+            return;
+        };
+        let mut candidate = self.settings.effective();
+        if let Some(pos) = candidate
+            .never_park_hosts
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case(&host))
+        {
+            candidate.never_park_hosts.remove(pos);
+            let _ = self.apply_settings_candidate(
+                candidate,
+                &format!("Removed {host} from always-awake sites."),
+                "toggle_never_park_site",
+            );
+        } else {
+            if candidate.never_park_hosts.len() >= 128 {
+                candidate.never_park_hosts.remove(0);
+            }
+            candidate.never_park_hosts.push(host.clone());
+            let _ = self.apply_settings_candidate(
+                candidate,
+                &format!("Always keeping {host} awake."),
+                "toggle_never_park_site",
+            );
+        }
+    }
+
+    pub fn open_qr_popup_for_url(&mut self, url: &str) {
         self.bookmarks_panel_open = false;
         self.history_panel_open = false;
         self.downloads_panel_open = false;
         self.memory_panel_open = false;
         self.tab_search_open = false;
         self.command_palette_open = false;
-        self.qr_popup_url = url.clone();
-        self.qr_popup_matrix = crate::qr::encode_qr(&url);
+        self.qr_popup_url = url.to_string();
+        self.qr_popup_matrix = crate::qr::encode_qr(url);
         self.qr_popup_open = true;
         self.recompute_layout();
     }
@@ -27453,14 +27635,16 @@ impl BrowserApp {
     }
 
     fn filtered_command_palette_items(&self) -> Vec<(&'static str, &'static str, usize)> {
-        let all: [(&'static str, &'static str, usize); 14] = [
+        let all: [(&'static str, &'static str, usize); 18] = [
             ("New Tab", "Ctrl+T", 0),
             ("New Private Window", "", 1),
             ("Split View", "Alt+V", 2),
             ("Reader Mode", "Alt+R", 3),
             ("Capture Screenshot", "Ctrl+Shift+S", 4),
+            ("Copy Screenshot to Clipboard", "Ctrl+Alt+S", 17),
             ("Save Page As...", "Ctrl+S", 5),
             ("Show QR Code for Current URL", "", 6),
+            ("Picture-in-Picture", "Alt+P", 16),
             ("Bookmarks", "Ctrl+Shift+O", 7),
             ("History", "Ctrl+H", 8),
             ("Downloads", "Ctrl+J", 9),
@@ -27468,6 +27652,8 @@ impl BrowserApp {
             ("Settings", "Ctrl+,", 11),
             ("Toggle Bookmarks Bar", "Ctrl+Shift+B", 12),
             ("Toggle Full Screen", "F11", 13),
+            ("Developer Tools", "F12", 14),
+            ("View Page Source", "Ctrl+U", 15),
         ];
         let q = self.command_palette_query.trim().to_ascii_lowercase();
         if q.is_empty() {
@@ -27484,7 +27670,7 @@ impl BrowserApp {
     fn execute_command_palette_action(&mut self, action_id: usize) {
         match action_id {
             0 => self.create_new_tab(),
-            1 => self.launch_private_window(),
+            1 => Self::launch_private_window(),
             2 => self.toggle_split_view(None),
             3 => self.toggle_reader_mode(),
             4 => self.capture_screenshot(),
@@ -27496,7 +27682,7 @@ impl BrowserApp {
                     .copyable_http_url()
                     .map(str::to_string)
                 {
-                    self.open_qr_popup_for_url(u);
+                    self.open_qr_popup_for_url(&u);
                 }
             }
             7 => self.open_bookmarks_panel(),
@@ -27506,6 +27692,10 @@ impl BrowserApp {
             11 => self.open_settings_panel(),
             12 => self.toggle_bookmarks_bar(),
             13 => self.toggle_fullscreen(),
+            14 => self.open_devtools(),
+            15 => self.view_page_source(),
+            16 => self.toggle_picture_in_picture(),
+            17 => self.copy_screenshot_to_clipboard(),
             _ => {}
         }
     }
@@ -30874,7 +31064,7 @@ impl BrowserApp {
         } else if idx == ws_count {
             let default_name = format!("Workspace {}", self.next_workspace_id);
             if let Some(name) = prompt_group_name_dialog(self.hwnd, &default_name) {
-                self.create_workspace(name);
+                self.create_workspace(&name);
             }
         } else if idx == ws_count + 1 {
             let cur = self
@@ -30883,7 +31073,7 @@ impl BrowserApp {
                 .map(|w| w.name.clone())
                 .unwrap_or_else(|| "Main".to_string());
             if let Some(name) = prompt_group_name_dialog(self.hwnd, &cur) {
-                self.rename_active_workspace(name);
+                self.rename_active_workspace(&name);
             }
         } else if idx == ws_count + 2 {
             let cur_idx = self.active_workspace_idx;
@@ -33650,7 +33840,7 @@ impl BrowserApp {
                 }
                 3 => {
                     if let Some(new_name) = prompt_group_name_dialog(self.hwnd, &group.title)
-                        && self.tabs.rename_group(gid, new_name)
+                        && self.tabs.rename_group(gid, &new_name)
                     {
                         self.schedule_session_save();
                         self.recompute_layout();

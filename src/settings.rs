@@ -321,6 +321,38 @@ pub struct BrowserSettings {
     pub custom_theme_colors: CustomThemeColors,
     /// Optional custom download folder path (empty = Windows Downloads folder).
     pub custom_download_dir: String,
+    /// Hostnames whose tabs are kept awake automatically when switching tabs.
+    pub never_park_hosts: Vec<String>,
+}
+
+pub fn extract_host_lower(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let after_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("HTTPS://"))
+        .or_else(|| trimmed.strip_prefix("HTTP://"))?;
+    let host_port = after_scheme.split(['/', '?', '#']).next()?;
+    let host_no_auth = host_port.rsplit('@').next()?;
+    let host = if host_no_auth.starts_with('[') {
+        host_no_auth.split(']').next()?.trim_start_matches('[')
+    } else {
+        host_no_auth.split(':').next()?
+    };
+    let clean = host.trim().to_ascii_lowercase();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
+impl BrowserSettings {
+    pub fn is_host_never_parked(&self, url: &str) -> bool {
+        let Some(host) = extract_host_lower(url) else {
+            return false;
+        };
+        self.never_park_hosts.iter().any(|entry| {
+            let e = entry.trim().to_ascii_lowercase();
+            !e.is_empty() && (host == e || host.ends_with(&format!(".{e}")))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,6 +448,7 @@ impl Default for BrowserSettings {
             auto_park_delay: AutoParkDelay::Immediate,
             custom_theme_colors: CustomThemeColors::default(),
             custom_download_dir: String::new(),
+            never_park_hosts: Vec::new(),
         }
     }
 }
@@ -507,6 +540,21 @@ pub fn serialize_settings(settings: &BrowserSettings) -> String {
             .join(",");
         if !joined.is_empty() {
             body.push_str(&format!("PREF\tblocker_exceptions\t{joined}\n"));
+        }
+    }
+    if !settings.never_park_hosts.is_empty() {
+        let joined = settings
+            .never_park_hosts
+            .iter()
+            .take(128)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| {
+                !s.is_empty() && !s.contains('\n') && !s.contains('\r') && !s.contains('\t')
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        if !joined.is_empty() {
+            body.push_str(&format!("PREF\tnever_park_hosts\t{joined}\n"));
         }
     }
     body.push_str(&format!(
@@ -866,6 +914,15 @@ pub fn parse_settings_str(content: &str) -> SettingsLoadOutcome {
                     .collect();
                 saw_any_pref = true;
             }
+            "never_park_hosts" => {
+                parsed.never_park_hosts = val
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .take(128)
+                    .collect();
+                saw_any_pref = true;
+            }
             "auto_update_enabled" => {
                 let Some(flag) = parse_bool_flag(val) else {
                     return SettingsLoadOutcome::InvalidOrIncompatible {
@@ -1034,6 +1091,7 @@ mod tests {
             auto_park_delay: AutoParkDelay::FiveMinutes,
             custom_theme_colors: CustomThemeColors::default(),
             custom_download_dir: String::new(),
+            never_park_hosts: vec!["example.com".to_string()],
         };
         store
             .apply_and_save(&tmp_dir, custom.clone())
@@ -1084,6 +1142,7 @@ mod tests {
             auto_park_delay: AutoParkDelay::Immediate,
             custom_theme_colors: CustomThemeColors::default(),
             custom_download_dir: String::new(),
+            never_park_hosts: Vec::new(),
         };
         store
             .apply_and_save(&tmp_dir, saved_initial.clone())
@@ -1111,6 +1170,7 @@ mod tests {
             auto_park_delay: AutoParkDelay::FifteenMinutes,
             custom_theme_colors: CustomThemeColors::default(),
             custom_download_dir: String::new(),
+            never_park_hosts: Vec::new(),
         };
         let res = store.apply_and_save(&tmp_dir, failed_attempt);
         assert!(res.is_err(), "save should fail when .tmp is blocked");
@@ -1216,6 +1276,26 @@ mod tests {
         match parse_settings_str(&serialized) {
             SettingsLoadOutcome::Loaded(loaded) => {
                 assert_eq!(loaded.custom_engines, vec![yt, wiki]);
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_never_park_hosts_matching_and_roundtrip() {
+        let s = BrowserSettings {
+            never_park_hosts: vec!["whatsapp.com".to_string(), "example.org".to_string()],
+            ..BrowserSettings::default()
+        };
+        assert!(s.is_host_never_parked("https://web.whatsapp.com/chat"));
+        assert!(s.is_host_never_parked("https://example.org:8443/app"));
+        assert!(!s.is_host_never_parked("https://notwhatsapp.com/"));
+        assert!(!s.is_host_never_parked("about:blank"));
+
+        let serialized = serialize_settings(&s);
+        match parse_settings_str(&serialized) {
+            SettingsLoadOutcome::Loaded(loaded) => {
+                assert_eq!(loaded.never_park_hosts, s.never_park_hosts);
             }
             other => panic!("expected Loaded, got {other:?}"),
         }

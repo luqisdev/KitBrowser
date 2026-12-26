@@ -113,7 +113,7 @@ impl DnsManager {
                                 }
                             }
                             let _guard = ConnGuard(ac);
-                            handle_socks5_client(stream, sh, st, hwnd_raw, msg_id);
+                            handle_socks5_client(stream, &sh, &st, hwnd_raw, msg_id);
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -262,8 +262,8 @@ fn post_status_changed(hwnd_raw: isize, msg_id: u32) {
 
 fn handle_socks5_client(
     mut client: TcpStream,
-    shared: Arc<Mutex<DnsSharedState>>,
-    stop_flag: Arc<AtomicBool>,
+    shared: &Arc<Mutex<DnsSharedState>>,
+    stop_flag: &Arc<AtomicBool>,
     hwnd_raw: isize,
     msg_id: u32,
 ) {
@@ -326,7 +326,7 @@ fn handle_socks5_client(
             } else if let Ok(ip) = host.parse::<IpAddr>() {
                 vec![SocketAddr::new(ip, port)]
             } else {
-                match resolve_host_with_cache(&host, &shared) {
+                match resolve_host_with_cache(&host, shared) {
                     Ok(ips) => {
                         if let Ok(mut g) = shared.lock() {
                             g.verified_browsing_doh = true;
@@ -389,7 +389,7 @@ fn handle_socks5_client(
     let mut r_read = remote;
     let mut c_write = client;
 
-    let stop_u = Arc::clone(&stop_flag);
+    let stop_u = Arc::clone(stop_flag);
     let up = std::thread::spawn(move || {
         let mut buf = [0u8; 16384];
         while !stop_u.load(Ordering::Relaxed) {
@@ -792,7 +792,7 @@ mod tests {
         assert_eq!(&q[0..2], &[0xAB, 0xCD]);
 
         // Build synthetic DNS response with 1 A record (93.184.216.34)
-        let mut resp = q.clone();
+        let mut resp = q;
         resp[2] = 0x81;
         resp[3] = 0x80; // QR=1, RCODE=0
         resp[6] = 0x00;

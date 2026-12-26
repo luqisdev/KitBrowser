@@ -906,18 +906,18 @@ impl TabRecord {
 
     pub fn set_error(&mut self, message: String) {
         let attempted = self.pending_url.clone();
-        self.set_error_for_url(attempted, message);
+        self.set_error_for_url(attempted.as_deref(), message);
     }
 
-    pub fn set_error_for_url(&mut self, attempted_url: Option<String>, message: String) {
-        if let Some(ref u) = attempted_url
+    pub fn set_error_for_url(&mut self, attempted_url: Option<&str>, message: String) {
+        if let Some(u) = attempted_url
             && !u.is_empty()
         {
-            self.address_draft.clone_from(u);
+            self.address_draft = u.to_string();
             if self.committed_url.is_none() || self.title == "New Tab" {
                 self.title = fallback_title_for_url(u);
             }
-            self.failed_url = Some(u.clone());
+            self.failed_url = Some(u.to_string());
         }
         self.visual_state = TabVisualState::Error(message);
         self.pending_url = None;
@@ -966,7 +966,7 @@ impl TabManager {
         self.groups.iter().find(|g| g.id == group_id)
     }
 
-    pub fn create_group(&mut self, title: String, color: TabGroupColor) -> TabGroupId {
+    pub fn create_group(&mut self, title: &str, color: TabGroupColor) -> TabGroupId {
         let id = self.next_group_id;
         self.next_group_id += 1;
         let clean_title = if title.trim().is_empty() {
@@ -990,12 +990,12 @@ impl TabManager {
         color: TabGroupColor,
     ) -> Option<TabGroupId> {
         let _ = self.index_of_id(tab_id)?;
-        let gid = self.create_group(title, color);
+        let gid = self.create_group(&title, color);
         self.move_tab_to_group(tab_id, Some(gid));
         Some(gid)
     }
 
-    pub fn rename_group(&mut self, group_id: TabGroupId, title: String) -> bool {
+    pub fn rename_group(&mut self, group_id: TabGroupId, title: &str) -> bool {
         let clean = title.trim();
         if clean.is_empty() {
             return false;

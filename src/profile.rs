@@ -224,7 +224,7 @@ pub fn resolve_and_lock_profile(
             } else {
                 Err(ProfileError {
                     kind: ProfileErrorKind::PathUnwritableOrUnavailable,
-                    path: display_path.clone(),
+                    path: display_path,
                     message: format!(
                         "Unable to lock profile file '{}' ({err}). Refusing to fall back to a temporary profile.",
                         lock_file_path.display()
