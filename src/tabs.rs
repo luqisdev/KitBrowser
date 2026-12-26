@@ -2149,4 +2149,21 @@ mod tests {
         assert!(!tab.should_ignore_navigation_completed(102, true, 0));
         assert!(!tab.should_ignore_navigation_completed(102, false, 7));
     }
+
+    #[test]
+    fn test_waking_parked_tab_clears_parked_and_error_state() {
+        let mut tab = TabRecord::new_blank(1);
+        let url = "https://mail.google.com/mail/u/0/#inbox".to_string();
+        tab.update_committed_url(url.clone());
+        tab.is_parked = true;
+        tab.set_error_for_url(Some(&url), "Navigation timed out".to_string());
+        assert!(matches!(tab.visual_state, TabVisualState::Error(_)));
+        assert_eq!(tab.target_url(), Some(url.as_str()));
+
+        tab.begin_navigation(url.clone());
+        assert!(!tab.is_parked);
+        assert!(tab.failed_url.is_none());
+        assert_eq!(tab.visual_state, TabVisualState::Loading);
+        assert_eq!(tab.pending_url.as_deref(), Some(url.as_str()));
+    }
 }

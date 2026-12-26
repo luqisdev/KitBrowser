@@ -418,6 +418,8 @@ enum HitTarget {
     SettingsPrivImportPwCsvButton,
     SettingsPrivClearPwButton,
     QrCloseButton,
+    PermissionPromptAllowButton,
+    PermissionPromptDenyButton,
     CommandPaletteItem(usize),
     CommandPaletteBackdrop,
     SettingsAnimSystemButton,
@@ -659,6 +661,9 @@ struct LayoutMetrics {
     st_priv_clear_pw_btn_rect: RECT,
     qr_card_rect: RECT,
     qr_close_btn_rect: RECT,
+    perm_prompt_card_rect: RECT,
+    perm_prompt_allow_rect: RECT,
+    perm_prompt_deny_rect: RECT,
     cmd_palette_card_rect: RECT,
     cmd_palette_item_rects: Vec<RECT>,
     st_row_anim_rect: RECT,
@@ -822,6 +827,14 @@ struct UiAnimationState {
     paint_durations_ms: Vec<f32>,
 }
 
+pub struct PendingPermissionPrompt {
+    pub origin: String,
+    pub kind: crate::permissions::SitePermissionKind,
+    pub args:
+        webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+    pub deferral: Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Deferral>,
+}
+
 pub struct BrowserApp {
     pub hwnd: HWND,
     pub address_edit: HWND,
@@ -860,6 +873,7 @@ pub struct BrowserApp {
     pub bookmarks: BookmarkStore,
     pub extensions: crate::extensions::ExtensionStore,
     pub passwords: crate::passwords::PasswordStore,
+    pending_permission_prompt: Option<PendingPermissionPrompt>,
     pub browsing_history: BrowsingHistoryStore,
     pub downloads: DownloadStore,
     pub settings: SettingsStore,
@@ -1411,6 +1425,7 @@ impl BrowserApp {
             bookmarks: BookmarkStore::new_unloaded(),
             extensions: crate::extensions::ExtensionStore::new(),
             passwords: crate::passwords::PasswordStore::new(),
+            pending_permission_prompt: None,
             browsing_history: BrowsingHistoryStore::new_unloaded(),
             downloads: DownloadStore::new_unloaded(),
             settings,
@@ -11012,15 +11027,42 @@ impl BrowserApp {
         self.cancel_pending_scroll_restore("activating_tab");
         let active_id = self.tabs.active_tab_id();
         self.auto_park_deadlines.remove(&active_id);
-        if self
-            .webview_host
-            .activate_retained_controller(active_id, self.layout.content_rect)
-        {
-            self.tabs.active_tab_mut().is_parked = false;
-            self.sync_controls_with_active_tab(false);
-            self.telemetry
-                .log_event("retained_tab_activated", &format!("\"tab_id\":{active_id}"));
-            return;
+        if self.webview_host.has_retained_controller(active_id) {
+            self.cancel_nav_stall_timeout();
+            let new_epoch = self.tabs.bump_epoch();
+            if self.webview_host.activate_retained_controller(
+                active_id,
+                new_epoch,
+                self.layout.content_rect,
+            ) {
+                let live_state = self
+                    .webview_host
+                    .live_controller()
+                    .filter(|l| l.tab_id == active_id)
+                    .map(|l| l.current_source_and_title());
+                let tab = self.tabs.active_tab_mut();
+                tab.is_parked = false;
+                tab.failed_url = None;
+                if tab.visual_state == TabVisualState::Loading
+                    && let Some((Some(src), title_opt)) = live_state
+                    && !src.is_empty()
+                    && src != "about:blank"
+                {
+                    tab.update_committed_url(src.clone());
+                    tab.address_draft = src;
+                    tab.pending_url = None;
+                    if let Some(t) = title_opt
+                        && !t.is_empty()
+                    {
+                        tab.title = t;
+                    }
+                    tab.visual_state = TabVisualState::Ready;
+                }
+                self.sync_controls_with_active_tab(false);
+                self.telemetry
+                    .log_event("retained_tab_activated", &format!("\"tab_id\":{active_id}"));
+                return;
+            }
         }
         let saved_url = self.tabs.active_tab().target_url().map(str::to_string);
         if let Some(url) = saved_url {
@@ -11458,8 +11500,18 @@ impl BrowserApp {
                                     self.tabs.active_tab_mut().set_error(err);
                                     self.sync_controls_with_active_tab(false);
                                 }
-                            } else if self.tabs.get_tab(tab_id).is_some_and(|t| t.is_muted) {
-                                let _ = self.webview_host.set_tab_muted(tab_id, true);
+                            } else {
+                                if tab_id == active_id
+                                    && epoch == active_epoch
+                                    && self.pending_nav_timeout == Some((tab_id, epoch))
+                                {
+                                    // Reset the navigation stall timer once the controller is ready so
+                                    // WebView2 startup/recreation latency does not consume the page-load budget.
+                                    self.start_nav_stall_timeout(tab_id, epoch);
+                                }
+                                if self.tabs.get_tab(tab_id).is_some_and(|t| t.is_muted) {
+                                    let _ = self.webview_host.set_tab_muted(tab_id, true);
+                                }
                             }
                         }
                         Err(err) => {
@@ -11519,6 +11571,9 @@ impl BrowserApp {
                     if tab_id != self.tabs.active_tab_id() || epoch != self.tabs.current_epoch() {
                         continue;
                     }
+                    if self.pending_nav_timeout == Some((tab_id, epoch)) {
+                        self.cancel_nav_stall_timeout();
+                    }
                     let is_same_document = !is_new_document;
                     let is_post = {
                         let t = self.tabs.active_tab();
@@ -11528,6 +11583,8 @@ impl BrowserApp {
                     };
                     let tab_title = {
                         let tab = self.tabs.active_tab_mut();
+                        tab.is_parked = false;
+                        tab.failed_url = None;
                         tab.update_committed_url(uri.clone());
                         tab.pending_url = None;
                         tab.address_draft.clone_from(&uri);
@@ -12143,6 +12200,28 @@ impl BrowserApp {
                             }
                         }
                     }
+                }
+                WebViewEvent::PermissionPromptRequested {
+                    origin,
+                    kind,
+                    args,
+                    deferral,
+                } => {
+                    if let Some(prev) = self.pending_permission_prompt.take() {
+                        crate::webview::complete_permission_prompt(
+                            &prev.args,
+                            prev.deferral.as_ref(),
+                            false,
+                        );
+                    }
+                    self.pending_permission_prompt = Some(PendingPermissionPrompt {
+                        origin,
+                        kind,
+                        args,
+                        deferral,
+                    });
+                    self.recompute_layout();
+                    self.sync_library_panel_popup();
                 }
                 WebViewEvent::PermissionDecided {
                     origin,
@@ -12899,6 +12978,18 @@ impl BrowserApp {
                 return HitTarget::None;
             }
             return HitTarget::CommandPaletteBackdrop;
+        }
+        if self.pending_permission_prompt.is_some() {
+            if pt_in_rect(self.layout.perm_prompt_allow_rect, pt) {
+                return HitTarget::PermissionPromptAllowButton;
+            }
+            if pt_in_rect(self.layout.perm_prompt_deny_rect, pt) {
+                return HitTarget::PermissionPromptDenyButton;
+            }
+            if pt_in_rect(self.layout.perm_prompt_card_rect, pt) {
+                return HitTarget::None;
+            }
+            return HitTarget::PermissionPromptDenyButton;
         }
         if self.qr_popup_open {
             if pt_in_rect(self.layout.qr_close_btn_rect, pt) {
@@ -14318,6 +14409,12 @@ impl BrowserApp {
                 HitTarget::QrCloseButton => {
                     self.close_qr_popup();
                 }
+                HitTarget::PermissionPromptAllowButton => {
+                    self.resolve_permission_prompt(true);
+                }
+                HitTarget::PermissionPromptDenyButton => {
+                    self.resolve_permission_prompt(false);
+                }
                 HitTarget::CommandPaletteBackdrop => {
                     self.close_command_palette();
                 }
@@ -14774,6 +14871,8 @@ impl BrowserApp {
             | HitTarget::SettingsPrivImportPwCsvButton
             | HitTarget::SettingsPrivClearPwButton
             | HitTarget::QrCloseButton
+            | HitTarget::PermissionPromptAllowButton
+            | HitTarget::PermissionPromptDenyButton
             | HitTarget::CommandPaletteItem(_)
             | HitTarget::SettingsAnimSystemButton
             | HitTarget::SettingsAnimOnButton
@@ -14931,6 +15030,16 @@ impl BrowserApp {
                     self.sync_library_panel_popup();
                     return true;
                 }
+            }
+        }
+        if self.pending_permission_prompt.is_some() {
+            if vk == VK_ESCAPE.0 || vk == b'N' as u16 {
+                self.resolve_permission_prompt(false);
+                return true;
+            }
+            if vk == VK_RETURN.0 || vk == b'Y' as u16 {
+                self.resolve_permission_prompt(true);
+                return true;
             }
         }
         if self.qr_popup_open && vk == VK_ESCAPE.0 {
@@ -28505,6 +28614,174 @@ impl BrowserApp {
         self.recompute_layout();
     }
 
+    pub fn resolve_permission_prompt(&mut self, allowed: bool) {
+        let Some(prompt) = self.pending_permission_prompt.take() else {
+            return;
+        };
+        crate::webview::complete_permission_prompt(&prompt.args, prompt.deferral.as_ref(), allowed);
+        let decision = if allowed {
+            crate::permissions::PermissionDecision::Allow
+        } else {
+            crate::permissions::PermissionDecision::Deny
+        };
+        let _ = self.webview_host.permissions_handle().borrow_mut().set(
+            &self._profile_guard.user_data_folder,
+            &prompt.origin,
+            prompt.kind,
+            decision,
+            !self.is_private,
+        );
+        self.telemetry.log_event(
+            "permission_decided",
+            &format!(
+                "\"origin\":\"{}\",\"kind\":\"{}\",\"allowed\":{allowed}",
+                prompt.origin.replace('"', "\\\""),
+                prompt.kind.as_tag()
+            ),
+        );
+        self.layout.perm_prompt_card_rect = RECT::default();
+        self.layout.perm_prompt_allow_rect = RECT::default();
+        self.layout.perm_prompt_deny_rect = RECT::default();
+        self.recompute_layout();
+        self.sync_library_panel_popup();
+    }
+
+    fn paint_permission_prompt(&mut self, hdc: HDC, fp_rect: RECT) {
+        let Some(ref prompt) = self.pending_permission_prompt else {
+            return;
+        };
+        let pal = self.palette();
+        self.layout.perm_prompt_card_rect = fp_rect;
+        draw_round_box(
+            hdc,
+            fp_rect,
+            self.layout.scale(14),
+            pal.bg_card,
+            pal.border_subtle,
+        );
+        let pad = self.layout.scale(16);
+        let icon_sz = self.layout.scale(34);
+        let icon_box = RECT {
+            left: fp_rect.left + pad,
+            top: fp_rect.top + pad,
+            right: fp_rect.left + pad + icon_sz,
+            bottom: fp_rect.top + pad + icon_sz,
+        };
+        draw_round_box(
+            hdc,
+            icon_box,
+            self.layout.scale(9),
+            pal.accent_subtle,
+            pal.accent_subtle,
+        );
+        let icon_inner = RECT {
+            left: icon_box.left + self.layout.scale(7),
+            top: icon_box.top + self.layout.scale(7),
+            right: icon_box.right - self.layout.scale(7),
+            bottom: icon_box.bottom - self.layout.scale(7),
+        };
+        draw_icon_shield(hdc, icon_inner, pal.accent, self.icon_stroke_w());
+
+        let mut title_rc = RECT {
+            left: icon_box.right + self.layout.scale(12),
+            top: fp_rect.top + pad - self.layout.scale(1),
+            right: fp_rect.right - pad,
+            bottom: fp_rect.top + pad + self.layout.scale(20),
+        };
+        draw_text_line(
+            hdc,
+            &prompt.origin,
+            &mut title_rc,
+            self.fonts.ui_bold_font,
+            pal.text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        let mut sub_rc = RECT {
+            left: icon_box.right + self.layout.scale(12),
+            top: title_rc.bottom + self.layout.scale(2),
+            right: fp_rect.right - pad,
+            bottom: title_rc.bottom + self.layout.scale(22),
+        };
+        draw_text_line(
+            hdc,
+            &format!("Wants permission to use {}", prompt.kind.label()),
+            &mut sub_rc,
+            self.fonts.small_font,
+            pal.text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let btn_h = self.layout.scale(30);
+        let btn_w = self.layout.scale(84);
+        let btn_y = fp_rect.bottom - pad - btn_h;
+        let allow_rc = RECT {
+            left: fp_rect.right - pad - btn_w,
+            top: btn_y,
+            right: fp_rect.right - pad,
+            bottom: btn_y + btn_h,
+        };
+        let deny_rc = RECT {
+            left: allow_rc.left - self.layout.scale(8) - btn_w,
+            top: btn_y,
+            right: allow_rc.left - self.layout.scale(8),
+            bottom: btn_y + btn_h,
+        };
+        self.layout.perm_prompt_allow_rect = allow_rc;
+        self.layout.perm_prompt_deny_rect = deny_rc;
+
+        let deny_hov = self.hover_target == HitTarget::PermissionPromptDenyButton;
+        draw_round_box(
+            hdc,
+            deny_rc,
+            self.layout.scale(8),
+            if deny_hov {
+                pal.bg_btn_hover
+            } else {
+                pal.bg_tab_idle
+            },
+            if deny_hov {
+                pal.border_active
+            } else {
+                pal.border_subtle
+            },
+        );
+        let mut d_txt = deny_rc;
+        draw_text_line(
+            hdc,
+            "Deny",
+            &mut d_txt,
+            self.fonts.small_font,
+            pal.text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        let allow_hov = self.hover_target == HitTarget::PermissionPromptAllowButton;
+        draw_round_box(
+            hdc,
+            allow_rc,
+            self.layout.scale(8),
+            if allow_hov {
+                pal.accent_subtle
+            } else {
+                pal.accent
+            },
+            pal.accent,
+        );
+        let mut a_txt = allow_rc;
+        draw_text_line(
+            hdc,
+            "Allow",
+            &mut a_txt,
+            self.fonts.ui_bold_font,
+            if allow_hov {
+                pal.text_primary
+            } else {
+                pal.bg_canvas
+            },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
+
     pub fn open_command_palette(&mut self) {
         self.bookmarks_panel_open = false;
         self.history_panel_open = false;
@@ -31577,6 +31854,21 @@ impl BrowserApp {
                 right: fp_left + fp_w,
                 bottom: fp_top + fp_h,
             })
+        } else if self.pending_permission_prompt.is_some() {
+            let width = (self.layout.client_rect.right - self.layout.client_rect.left).max(320);
+            let fp_w = self
+                .layout
+                .scale(372)
+                .min((width - self.layout.scale(24)).max(240));
+            let fp_top = self.layout.nav_bar_rect.bottom + self.layout.scale(14);
+            let fp_h = self.layout.scale(128);
+            let fp_left = ((width - fp_w) / 2).max(self.layout.scale(12));
+            Some(RECT {
+                left: fp_left,
+                top: fp_top,
+                right: fp_left + fp_w,
+                bottom: fp_top + fp_h,
+            })
         } else {
             None
         }
@@ -31809,6 +32101,8 @@ extern "system" fn library_panel_wnd_proc(
                         app.paint_command_palette(mem_dc, fp_rect);
                     } else if app.qr_popup_open {
                         app.paint_qr_popup(mem_dc, fp_rect);
+                    } else if app.pending_permission_prompt.is_some() {
+                        app.paint_permission_prompt(mem_dc, fp_rect);
                     }
                     unsafe {
                         let _ = windows::Win32::Graphics::Gdi::SetViewportOrgEx(mem_dc, 0, 0, None);

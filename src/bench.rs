@@ -106,7 +106,7 @@ impl BenchOptions {
             auto_verify_suite: false,
             auto_exit_ms: None,
             simulate_no_webview2: false,
-            nav_stall_timeout_ms: 12_000,
+            nav_stall_timeout_ms: 30_000,
             disable_animations: false,
             force_animations: false,
         };

@@ -213,6 +213,12 @@ pub enum WebViewEvent {
         ok: bool,
         error: Option<String>,
     },
+    PermissionPromptRequested {
+        origin: String,
+        kind: crate::permissions::SitePermissionKind,
+        args: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+        deferral: Option<ICoreWebView2Deferral>,
+    },
 }
 
 pub fn format_download_interrupt_reason(reason: i32) -> &'static str {
@@ -266,6 +272,7 @@ pub fn format_download_interrupt_reason(reason: i32) -> &'static str {
 pub struct LiveController {
     pub tab_id: TabId,
     pub epoch: u64,
+    pub shared_epoch: Rc<Cell<u64>>,
     pub controller: ICoreWebView2Controller,
     pub webview: ICoreWebView2,
     pub nav_starting_token: i64,
@@ -645,6 +652,11 @@ window.addEventListener('keydown', function(e) {
 })();"#;
 
 impl LiveController {
+    pub fn set_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.shared_epoch.set(epoch);
+    }
+
     pub fn set_bounds(&self, bounds: RECT) {
         unsafe {
             let _ = self.controller.SetBounds(bounds);
@@ -1522,13 +1534,19 @@ impl WebViewHost {
         self.retained_controllers.len()
     }
 
-    pub fn activate_retained_controller(&mut self, tab_id: TabId, bounds: RECT) -> bool {
-        let Some(ctrl) = self.retained_controllers.remove(&tab_id) else {
+    pub fn activate_retained_controller(
+        &mut self,
+        tab_id: TabId,
+        new_epoch: u64,
+        bounds: RECT,
+    ) -> bool {
+        let Some(mut ctrl) = self.retained_controllers.remove(&tab_id) else {
             return false;
         };
         if let Some(prev) = self.live.take() {
             prev.close_and_unregister();
         }
+        ctrl.set_epoch(new_epoch);
         ctrl.set_bounds_with_visibility(bounds, true);
         self.live = Some(ctrl);
         self.live_active_flag.set(true);
@@ -1674,16 +1692,22 @@ impl WebViewHost {
         let mut tc_tok = 0i64;
         let _ = unsafe { webview.add_DocumentTitleChanged(&tc_handler, &mut tc_tok) };
 
-        let nav_starting_token = register_nav_starting(&webview, 0, 0, Rc::clone(sink))?;
-        let history_changed_token = register_history_changed(&webview, 0, 0, Rc::clone(sink))?;
-        let nav_completed_token = register_nav_completed(&webview, 0, 0, Rc::clone(sink))?;
-        let web_message_token = register_web_message_received(&webview, 0, 0, Rc::clone(sink))?;
-        let new_window_token = register_new_window_requested(&webview, 0, 0, Rc::clone(sink))?;
+        let shared_epoch = Rc::new(Cell::new(0));
+        let nav_starting_token =
+            register_nav_starting(&webview, 0, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+        let history_changed_token =
+            register_history_changed(&webview, 0, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+        let nav_completed_token =
+            register_nav_completed(&webview, 0, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+        let web_message_token =
+            register_web_message_received(&webview, 0, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+        let new_window_token =
+            register_new_window_requested(&webview, 0, Rc::clone(&shared_epoch), Rc::clone(sink))?;
         let web_resource_token = register_web_resource_requested(
             &webview,
             self.environment.as_ref(),
             0,
-            0,
+            Rc::clone(&shared_epoch),
             Rc::clone(&self.blocker),
             Rc::clone(&self.active_page_url),
             Rc::clone(sink),
@@ -1692,6 +1716,7 @@ impl WebViewHost {
         let live = LiveController {
             tab_id: 0,
             epoch: 0,
+            shared_epoch,
             controller,
             webview,
             nav_starting_token,
@@ -2142,17 +2167,36 @@ impl WebViewHost {
                 .map_err(|e| format!("Failed to obtain CoreWebView2 interface: {e}"))?
         };
 
+        let shared_epoch = Rc::new(Cell::new(epoch));
+
         // Preserve default security settings: we do not weaken web security, script/XSS filters, or sandbox defaults.
         if self.early_nav_dispatch {
             let nav_starting_token =
-                register_nav_starting(&webview, tab_id, epoch, Rc::clone(sink))?;
-            let nav_completed_token =
-                register_nav_completed(&webview, tab_id, epoch, Rc::clone(sink))?;
-            let web_message_token =
-                register_web_message_received(&webview, tab_id, epoch, Rc::clone(sink))?;
-            let new_window_token =
-                register_new_window_requested(&webview, tab_id, epoch, Rc::clone(sink))?;
-            let _fs_token = register_fullscreen_element_changed(&webview, tab_id, epoch, sink);
+                register_nav_starting(&webview, tab_id, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+            let nav_completed_token = register_nav_completed(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                Rc::clone(sink),
+            )?;
+            let web_message_token = register_web_message_received(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                Rc::clone(sink),
+            )?;
+            let new_window_token = register_new_window_requested(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                Rc::clone(sink),
+            )?;
+            let _fs_token = register_fullscreen_element_changed(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                sink,
+            );
             let _perm_token = register_permission_requested(
                 &webview,
                 HWND::default(),
@@ -2162,7 +2206,7 @@ impl WebViewHost {
             let download_starting_token = register_download_starting(
                 &webview,
                 tab_id,
-                epoch,
+                Rc::clone(&shared_epoch),
                 Rc::clone(&self.next_download_id),
                 Rc::clone(&self.active_downloads),
                 Rc::clone(sink),
@@ -2171,7 +2215,7 @@ impl WebViewHost {
                 &webview,
                 self.environment.as_ref(),
                 tab_id,
-                epoch,
+                Rc::clone(&shared_epoch),
                 Rc::clone(&self.blocker),
                 Rc::clone(&self.active_page_url),
                 Rc::clone(sink),
@@ -2220,14 +2264,26 @@ impl WebViewHost {
                 }
             }
 
-            let source_changed_token =
-                register_source_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
-            let history_changed_token =
-                register_history_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
-            let title_changed_token =
-                register_title_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
+            let source_changed_token = register_source_changed(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                Rc::clone(sink),
+            )?;
+            let history_changed_token = register_history_changed(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                Rc::clone(sink),
+            )?;
+            let title_changed_token = register_title_changed(
+                &webview,
+                tab_id,
+                Rc::clone(&shared_epoch),
+                Rc::clone(sink),
+            )?;
             let (audio_playing_token, muted_changed_token) =
-                register_audio_handlers(&webview, tab_id, epoch, sink);
+                register_audio_handlers(&webview, tab_id, Rc::clone(&shared_epoch), sink);
 
             let active_find_seq = Rc::new(Cell::new(0u64));
             let (find_controller, find_options, find_active_match_token, find_match_count_token) =
@@ -2235,7 +2291,7 @@ impl WebViewHost {
                     self.environment.as_ref(),
                     &webview,
                     tab_id,
-                    epoch,
+                    Rc::clone(&shared_epoch),
                     &active_find_seq,
                     sink,
                 );
@@ -2243,6 +2299,7 @@ impl WebViewHost {
             let live = LiveController {
                 tab_id,
                 epoch,
+                shared_epoch,
                 controller,
                 webview,
                 nav_starting_token,
@@ -2271,20 +2328,32 @@ impl WebViewHost {
             return Ok(true);
         }
 
-        let nav_starting_token = register_nav_starting(&webview, tab_id, epoch, Rc::clone(sink))?;
+        let nav_starting_token =
+            register_nav_starting(&webview, tab_id, Rc::clone(&shared_epoch), Rc::clone(sink))?;
         let source_changed_token =
-            register_source_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
+            register_source_changed(&webview, tab_id, Rc::clone(&shared_epoch), Rc::clone(sink))?;
         let history_changed_token =
-            register_history_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
-        let title_changed_token = register_title_changed(&webview, tab_id, epoch, Rc::clone(sink))?;
+            register_history_changed(&webview, tab_id, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+        let title_changed_token =
+            register_title_changed(&webview, tab_id, Rc::clone(&shared_epoch), Rc::clone(sink))?;
         let (audio_playing_token, muted_changed_token) =
-            register_audio_handlers(&webview, tab_id, epoch, sink);
-        let nav_completed_token = register_nav_completed(&webview, tab_id, epoch, Rc::clone(sink))?;
-        let web_message_token =
-            register_web_message_received(&webview, tab_id, epoch, Rc::clone(sink))?;
-        let new_window_token =
-            register_new_window_requested(&webview, tab_id, epoch, Rc::clone(sink))?;
-        let _fs_token = register_fullscreen_element_changed(&webview, tab_id, epoch, sink);
+            register_audio_handlers(&webview, tab_id, Rc::clone(&shared_epoch), sink);
+        let nav_completed_token =
+            register_nav_completed(&webview, tab_id, Rc::clone(&shared_epoch), Rc::clone(sink))?;
+        let web_message_token = register_web_message_received(
+            &webview,
+            tab_id,
+            Rc::clone(&shared_epoch),
+            Rc::clone(sink),
+        )?;
+        let new_window_token = register_new_window_requested(
+            &webview,
+            tab_id,
+            Rc::clone(&shared_epoch),
+            Rc::clone(sink),
+        )?;
+        let _fs_token =
+            register_fullscreen_element_changed(&webview, tab_id, Rc::clone(&shared_epoch), sink);
         let _perm_token = register_permission_requested(
             &webview,
             HWND::default(),
@@ -2294,7 +2363,7 @@ impl WebViewHost {
         let download_starting_token = register_download_starting(
             &webview,
             tab_id,
-            epoch,
+            Rc::clone(&shared_epoch),
             Rc::clone(&self.next_download_id),
             Rc::clone(&self.active_downloads),
             Rc::clone(sink),
@@ -2303,7 +2372,7 @@ impl WebViewHost {
             &webview,
             self.environment.as_ref(),
             tab_id,
-            epoch,
+            Rc::clone(&shared_epoch),
             Rc::clone(&self.blocker),
             Rc::clone(&self.active_page_url),
             Rc::clone(sink),
@@ -2328,7 +2397,7 @@ impl WebViewHost {
                 self.environment.as_ref(),
                 &webview,
                 tab_id,
-                epoch,
+                Rc::clone(&shared_epoch),
                 &active_find_seq,
                 sink,
             );
@@ -2336,6 +2405,7 @@ impl WebViewHost {
         let live = LiveController {
             tab_id,
             epoch,
+            shared_epoch,
             controller,
             webview,
             nav_starting_token,
@@ -2392,7 +2462,7 @@ fn init_native_find(
     env: Option<&ICoreWebView2Environment>,
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     active_find_seq: &Rc<Cell<u64>>,
     sink: &EventSink,
 ) -> (
@@ -2423,6 +2493,7 @@ fn init_native_find(
 
     let sink_active = Rc::clone(sink);
     let seq_active = Rc::clone(active_find_seq);
+    let epoch_active = Rc::clone(&epoch);
     let active_handler: ICoreWebView2FindActiveMatchIndexChangedEventHandler =
         FindActiveMatchIndexChangedEventHandler::create(Box::new(move |sender, _args| {
             let find_seq = seq_active.get();
@@ -2432,7 +2503,7 @@ fn init_native_find(
                 let (active_idx, count) = read_find_counts(&f);
                 sink_active(WebViewEvent::FindMatchStateChanged {
                     tab_id,
-                    epoch,
+                    epoch: epoch_active.get(),
                     find_seq,
                     active_match_index: active_idx,
                     match_count: count,
@@ -2450,6 +2521,7 @@ fn init_native_find(
 
     let sink_count = Rc::clone(sink);
     let seq_count = Rc::clone(active_find_seq);
+    let epoch_count = epoch;
     let count_handler: ICoreWebView2FindMatchCountChangedEventHandler =
         FindMatchCountChangedEventHandler::create(Box::new(move |sender, _args| {
             let find_seq = seq_count.get();
@@ -2459,7 +2531,7 @@ fn init_native_find(
                 let (active_idx, count) = read_find_counts(&f);
                 sink_count(WebViewEvent::FindMatchStateChanged {
                     tab_id,
-                    epoch,
+                    epoch: epoch_count.get(),
                     find_seq,
                     active_match_index: active_idx,
                     match_count: count,
@@ -2501,7 +2573,7 @@ fn read_webview_state(webview: &ICoreWebView2) -> (String, String) {
 fn register_fullscreen_element_changed(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: &EventSink,
 ) -> Option<i64> {
     use webview2_com::ContainsFullScreenElementChangedEventHandler;
@@ -2513,7 +2585,7 @@ fn register_fullscreen_element_changed(
                 if unsafe { wv.ContainsFullScreenElement(&mut is_fs) }.is_ok() {
                     sink(WebViewEvent::FullScreenElementChanged {
                         tab_id,
-                        epoch,
+                        epoch: epoch.get(),
                         is_fullscreen: is_fs.as_bool(),
                     });
                 }
@@ -2535,7 +2607,7 @@ fn register_fullscreen_element_changed(
 fn register_nav_starting(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2NavigationStartingEventHandler =
@@ -2555,7 +2627,7 @@ fn register_nav_starting(
                     if !uri.is_empty() && uri != "about:blank" {
                         sink(WebViewEvent::NavigationStarting {
                             tab_id,
-                            epoch,
+                            epoch: epoch.get(),
                             navigation_id: nav_id,
                             uri,
                         });
@@ -2576,7 +2648,7 @@ fn register_nav_starting(
 fn register_source_changed(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2SourceChangedEventHandler =
@@ -2593,7 +2665,7 @@ fn register_source_changed(
                     if !uri.is_empty() && uri != "about:blank" {
                         sink(WebViewEvent::SourceChanged {
                             tab_id,
-                            epoch,
+                            epoch: epoch.get(),
                             uri,
                             is_new_document: is_new_doc.as_bool(),
                         });
@@ -2614,12 +2686,15 @@ fn register_source_changed(
 fn register_history_changed(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2HistoryChangedEventHandler =
         HistoryChangedEventHandler::create(Box::new(move |_sender, _args| {
-            sink(WebViewEvent::HistoryChanged { tab_id, epoch });
+            sink(WebViewEvent::HistoryChanged {
+                tab_id,
+                epoch: epoch.get(),
+            });
             Ok(())
         }));
     let mut token = 0i64;
@@ -2634,7 +2709,7 @@ fn register_history_changed(
 fn register_title_changed(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2DocumentTitleChangedEventHandler =
@@ -2644,7 +2719,7 @@ fn register_title_changed(
                 if !title.is_empty() {
                     sink(WebViewEvent::DocumentTitleChanged {
                         tab_id,
-                        epoch,
+                        epoch: epoch.get(),
                         title,
                     });
                 }
@@ -2727,7 +2802,7 @@ fn read_webview_audio_state(wv8: &ICoreWebView2_8) -> (bool, bool) {
 fn register_audio_handlers(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: &EventSink,
 ) -> (Option<i64>, Option<i64>) {
     let Ok(wv8) = webview.cast::<ICoreWebView2_8>() else {
@@ -2735,6 +2810,7 @@ fn register_audio_handlers(
     };
 
     let sink_audio = Rc::clone(sink);
+    let epoch_audio = Rc::clone(&epoch);
     let audio_handler: ICoreWebView2IsDocumentPlayingAudioChangedEventHandler =
         IsDocumentPlayingAudioChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender
@@ -2743,7 +2819,7 @@ fn register_audio_handlers(
                 let (is_playing_audio, is_muted) = read_webview_audio_state(&wv8);
                 sink_audio(WebViewEvent::AudioStateChanged {
                     tab_id,
-                    epoch,
+                    epoch: epoch_audio.get(),
                     is_playing_audio,
                     is_muted,
                 });
@@ -2761,6 +2837,7 @@ fn register_audio_handlers(
         };
 
     let sink_mute = Rc::clone(sink);
+    let epoch_mute = epoch;
     let mute_handler: ICoreWebView2IsMutedChangedEventHandler =
         IsMutedChangedEventHandler::create(Box::new(move |sender, _args| {
             if let Some(wv) = sender
@@ -2769,7 +2846,7 @@ fn register_audio_handlers(
                 let (is_playing_audio, is_muted) = read_webview_audio_state(&wv8);
                 sink_mute(WebViewEvent::AudioStateChanged {
                     tab_id,
-                    epoch,
+                    epoch: epoch_mute.get(),
                     is_playing_audio,
                     is_muted,
                 });
@@ -2789,7 +2866,7 @@ fn register_audio_handlers(
 fn register_nav_completed(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2NavigationCompletedEventHandler =
@@ -2816,7 +2893,7 @@ fn register_nav_completed(
 
                 sink(WebViewEvent::NavigationCompleted {
                     tab_id,
-                    epoch,
+                    epoch: epoch.get(),
                     navigation_id: nav_id,
                     is_success: is_success.as_bool(),
                     web_error_status: status,
@@ -2838,7 +2915,7 @@ fn register_nav_completed(
 fn register_web_message_received(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2WebMessageReceivedEventHandler =
@@ -2864,7 +2941,7 @@ fn register_web_message_received(
                     if !msg.is_empty() {
                         sink(WebViewEvent::WebMessageReceived {
                             tab_id,
-                            epoch,
+                            epoch: epoch.get(),
                             source,
                             message: msg,
                         });
@@ -2897,7 +2974,7 @@ fn read_download_operation_progress(op: &ICoreWebView2DownloadOperation) -> (u64
 fn register_new_window_requested(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     sink: EventSink,
 ) -> Result<i64, String> {
     let handler: ICoreWebView2NewWindowRequestedEventHandler =
@@ -2933,7 +3010,7 @@ fn register_new_window_requested(
                         }
                         sink(WebViewEvent::NewWindowRequested {
                             tab_id,
-                            epoch,
+                            epoch: epoch.get(),
                             uri,
                             is_user_initiated,
                         });
@@ -2953,7 +3030,7 @@ fn register_new_window_requested(
 
 fn register_permission_requested(
     webview: &ICoreWebView2,
-    owner_hwnd: HWND,
+    _owner_hwnd: HWND,
     permissions: Rc<std::cell::RefCell<crate::permissions::SitePermissionsStore>>,
     sink: EventSink,
 ) -> Option<i64> {
@@ -2965,7 +3042,6 @@ fn register_permission_requested(
         ICoreWebView2PermissionRequestedEventHandler,
     };
     use webview2_com::PermissionRequestedEventHandler;
-    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
     let handler: ICoreWebView2PermissionRequestedEventHandler =
         PermissionRequestedEventHandler::create(Box::new(
             move |_sender, args: Option<ICoreWebView2PermissionRequestedEventArgs>| {
@@ -2991,42 +3067,26 @@ fn register_permission_requested(
                     let _ = args.Uri(&mut uri_ptr);
                     let uri = take_pwstr(uri_ptr);
                     let origin = origin_from_uri(&uri).unwrap_or(uri);
-                    let decision = if let Some(saved) = permissions.borrow().get(&origin, kind) {
-                        saved
-                    } else {
-                        let msg = format!(
-                            "Allow {origin} to use {}?\n\nYes = Allow   No = Deny",
-                            kind.label()
-                        );
-                        let msg_w = pwstr_from_str(&msg);
-                        let title_w = pwstr_from_str("KitBrowser Site Permission");
-                        let owner_opt = if owner_hwnd.is_invalid() {
-                            None
-                        } else {
-                            Some(owner_hwnd)
+                    if let Some(saved) = permissions.borrow().get(&origin, kind) {
+                        let state = match saved {
+                            PermissionDecision::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+                            PermissionDecision::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
                         };
-                        let res = MessageBoxW(
-                            owner_opt,
-                            PCWSTR(msg_w.as_ptr()),
-                            PCWSTR(title_w.as_ptr()),
-                            MB_YESNO | MB_ICONQUESTION,
-                        );
-                        if res == IDYES {
-                            PermissionDecision::Allow
-                        } else {
-                            PermissionDecision::Deny
-                        }
-                    };
-                    let state = match decision {
-                        PermissionDecision::Allow => COREWEBVIEW2_PERMISSION_STATE_ALLOW,
-                        PermissionDecision::Deny => COREWEBVIEW2_PERMISSION_STATE_DENY,
-                    };
-                    let _ = args.SetState(state);
-                    sink(WebViewEvent::PermissionDecided {
-                        origin,
-                        kind,
-                        allowed: decision == PermissionDecision::Allow,
-                    });
+                        let _ = args.SetState(state);
+                        sink(WebViewEvent::PermissionDecided {
+                            origin,
+                            kind,
+                            allowed: saved == PermissionDecision::Allow,
+                        });
+                    } else {
+                        let deferral = args.GetDeferral().ok();
+                        sink(WebViewEvent::PermissionPromptRequested {
+                            origin,
+                            kind,
+                            args,
+                            deferral,
+                        });
+                    }
                 }
                 Ok(())
             },
@@ -3048,7 +3108,7 @@ fn register_web_resource_requested(
     webview: &ICoreWebView2,
     env: Option<&ICoreWebView2Environment>,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     blocker: Rc<std::cell::RefCell<crate::blocker::BlockerEngine>>,
     active_page_url: Rc<std::cell::RefCell<Option<String>>>,
     sink: EventSink,
@@ -3100,7 +3160,7 @@ fn register_web_resource_requested(
                             let _ = args.SetResponse(Some(&resp));
                             sink(WebViewEvent::ResourceBlocked {
                                 tab_id,
-                                epoch,
+                                epoch: epoch.get(),
                                 url: uri,
                             });
                         }
@@ -3139,7 +3199,7 @@ fn origin_from_uri(uri: &str) -> Option<String> {
 fn register_download_starting(
     webview: &ICoreWebView2,
     tab_id: TabId,
-    epoch: u64,
+    epoch: Rc<Cell<u64>>,
     next_download_id: Rc<Cell<u64>>,
     active_downloads: Rc<RefCell<HashMap<u64, ICoreWebView2DownloadOperation>>>,
     sink: EventSink,
@@ -3185,6 +3245,7 @@ fn register_download_starting(
 
                     // Register BytesReceivedChanged and StateChanged on the download operation
                     let sink_bytes = Rc::clone(&sink);
+                    let epoch_bytes = Rc::clone(&epoch);
                     let bytes_handler: ICoreWebView2BytesReceivedChangedEventHandler =
                         BytesReceivedChangedEventHandler::create(Box::new(move |sender, _args| {
                             if let Some(op) = sender {
@@ -3192,7 +3253,7 @@ fn register_download_starting(
                                     read_download_operation_progress(&op);
                                 sink_bytes(WebViewEvent::DownloadProgressChanged {
                                     tab_id,
-                                    epoch,
+                                    epoch: epoch_bytes.get(),
                                     download_id,
                                     bytes_received,
                                     total_bytes,
@@ -3204,6 +3265,7 @@ fn register_download_starting(
                     let _ = operation.add_BytesReceivedChanged(&bytes_handler, &mut bytes_token);
 
                     let sink_state = Rc::clone(&sink);
+                    let epoch_state = Rc::clone(&epoch);
                     let active_downloads_state = Rc::clone(&active_downloads);
                     let state_handler: ICoreWebView2StateChangedEventHandler =
                         StateChangedEventHandler::create(Box::new(move |sender, _args| {
@@ -3233,7 +3295,7 @@ fn register_download_starting(
                                     };
                                 sink_state(WebViewEvent::DownloadStateChanged {
                                     tab_id,
-                                    epoch,
+                                    epoch: epoch_state.get(),
                                     download_id,
                                     state: st.0,
                                     interrupt_reason: ir.0,
@@ -3250,7 +3312,7 @@ fn register_download_starting(
 
                     sink(WebViewEvent::DownloadStarting {
                         tab_id,
-                        epoch,
+                        epoch: epoch.get(),
                         download_id,
                         uri,
                         default_result_path,
@@ -3614,6 +3676,27 @@ impl WebViewHost {
             )
         }
         .is_ok()
+    }
+}
+
+pub fn complete_permission_prompt(
+    args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2PermissionRequestedEventArgs,
+    deferral: Option<&ICoreWebView2Deferral>,
+    allowed: bool,
+) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    };
+    let state = if allowed {
+        COREWEBVIEW2_PERMISSION_STATE_ALLOW
+    } else {
+        COREWEBVIEW2_PERMISSION_STATE_DENY
+    };
+    unsafe {
+        let _ = args.SetState(state);
+        if let Some(d) = deferral {
+            let _ = d.Complete();
+        }
     }
 }
 
