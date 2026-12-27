@@ -1,17 +1,21 @@
 # Build outputs
-/target/
+target/
+**/target/
 
 # Local development report, release packages, and local archive
 /REPORT.md
+/webviewversion/REPORT.md
 /release/
+/webviewversion/release/
 /archive/
+/webviewversion/archive/
 *.docx
 
 # Local benchmark captures, raw logs, and test profiles (curated public harness is allowlisted below)
-/benchmarks/*
-!/benchmarks/README.md
-!/benchmarks/public/
-!/benchmarks/public/**
+/webviewversion/benchmarks/*
+!/webviewversion/benchmarks/README.md
+!/webviewversion/benchmarks/public/
+!/webviewversion/benchmarks/public/**
 
 # Editor / IDE settings
 /.vscode/

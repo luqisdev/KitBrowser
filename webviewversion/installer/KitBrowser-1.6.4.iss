@@ -30,6 +30,7 @@ OutputBaseFilename=KitBrowser-Setup-x64-1.6.4
 SetupIconFile=..\assets\brand\kitbw.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
+LicenseFile=..\LICENSE
 WizardStyle=modern
 WizardImageFile=wizard_side.bmp
 WizardSmallImageFile=wizard_small.bmp
