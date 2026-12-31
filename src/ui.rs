@@ -28542,8 +28542,24 @@ impl BrowserApp {
         {
             hx_added = cnt;
         }
+        let mut pw_added = 0usize;
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) {
+            let ls = local.join("BraveSoftware\\Brave-Browser\\User Data\\Local State");
+            let ld = local.join("BraveSoftware\\Brave-Browser\\User Data\\Default\\Login Data");
+            if ls.exists() && ld.exists() {
+                pw_added = crate::passwords::import_chromium_login_data(
+                    &self._profile_guard.user_data_folder,
+                    &ls,
+                    &ld,
+                    &mut self.passwords,
+                )
+                .unwrap_or(0);
+            }
+        }
         self.settings_status_message = Some((
-            format!("Brave import: {bm_added} bookmarks, {hx_added} history entries imported."),
+            format!(
+                "Brave import: {bm_added} bookmarks, {hx_added} history, {pw_added} passwords imported."
+            ),
             false,
         ));
         self.recompute_layout();
@@ -28812,12 +28828,13 @@ impl BrowserApp {
     }
 
     fn filtered_command_palette_items(&self) -> Vec<(&'static str, &'static str, usize)> {
-        let all: [(&'static str, &'static str, usize); 24] = [
+        let all: [(&'static str, &'static str, usize); 26] = [
             ("New Tab", "Ctrl+T", 0),
             ("New Private Window", "", 1),
             ("Open File...", "Ctrl+O", 18),
             ("Split View", "Alt+V", 2),
             ("Reader Mode", "Alt+R", 3),
+            ("Toggle Force Dark Mode", "", 24),
             ("Translate Page", "", 20),
             ("Capture Screenshot", "Ctrl+Shift+S", 4),
             ("Copy Screenshot to Clipboard", "Ctrl+Alt+S", 17),
@@ -28831,8 +28848,13 @@ impl BrowserApp {
             ("Tab & Memory", "Ctrl+Shift+M", 10),
             ("Settings", "Ctrl+,", 11),
             ("Manage Extensions", "", 21),
-            ("Import from Brave (Bookmarks + History)", "", 22),
+            (
+                "Import from Brave (Bookmarks + History + Passwords)",
+                "",
+                22,
+            ),
             ("Import Passwords (.csv)", "", 23),
+            ("Export Portable Backup", "", 25),
             ("Toggle Bookmarks Bar", "Ctrl+Shift+B", 12),
             ("Toggle Full Screen", "F11", 13),
             ("Developer Tools", "F12", 14),
@@ -28888,6 +28910,38 @@ impl BrowserApp {
             }
             22 => self.import_from_brave_all(),
             23 => self.import_passwords_csv_dialog(),
+            24 => {
+                let _ = self.webview_host.execute_script_on_active(
+                    "(function(){var s=document.getElementById('kit-force-dark');if(s){s.remove();}else{s=document.createElement('style');s.id='kit-force-dark';s.textContent='html{filter:invert(0.92) hue-rotate(180deg)!important;background:#111!important;}img,video,picture,canvas,svg{filter:invert(1) hue-rotate(180deg)!important;}';document.head.appendChild(s);}})();",
+                );
+            }
+            25 => {
+                if let Some(desktop) = std::env::var_os("USERPROFILE").map(|p| {
+                    std::path::PathBuf::from(p)
+                        .join("Desktop")
+                        .join("KitBrowser-Portable-Backup")
+                }) {
+                    let _ = std::fs::create_dir_all(&desktop);
+                    for fname in [
+                        "kitbw_settings_v1.dat",
+                        "kitbw_bookmarks_v1.dat",
+                        "kitbw_permissions_v1.dat",
+                        "kitbw_passwords_v1.dpapi",
+                    ] {
+                        let src = self._profile_guard.user_data_folder.join(fname);
+                        if src.exists() {
+                            let _ = std::fs::copy(&src, desktop.join(fname));
+                        }
+                    }
+                    self.settings_status_message = Some((
+                        format!("Portable backup exported to {}", desktop.display()),
+                        false,
+                    ));
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+            }
             _ => {}
         }
     }
