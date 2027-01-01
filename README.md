@@ -19,7 +19,7 @@
 
 - **Appearance:** Graphite, Midnight, and **Custom** theme editor (5 customizable colors with HEX preview), frame-paced animations, and tab hover previews.
 - **Productivity:** **Workspaces**, collapsible **Tab Groups**, **Split View** (`Alt+V`), **Reader Mode** (`Alt+R`), **Command Palette** (`Ctrl+Shift+P`), **Tab Search** (`Ctrl+Shift+A`), and **Tab & Memory** panel (`Ctrl+Shift+M`).
-- **Tools & Downloads:** Smart address-bar autocomplete, custom search engines, **QR Code** sharing, **Save Page As** (`Ctrl+S`), **Capture Screenshot** (`Ctrl+Shift+S`), Chrome/Edge/HTML bookmark import, **Custom download location**, and Pause/Resume downloads.
+- **Tools & Downloads:** Smart address-bar autocomplete, custom search engines, **QR Code** sharing, **Save Page As** (`Ctrl+S`), **Capture Screenshot** (`Ctrl+Shift+S`), **Force Dark Mode**, **Export Portable Backup**, direct Brave/Chrome/Edge bookmark, history & **DPAPI + AES-256-GCM password import**, **Custom download location**, and Pause/Resume downloads.
 - **Privacy & Updates:** Isolated **Private Window**, browser-only **Cloudflare Secure DNS (DoH)**, opt-in **Tracker & Ad Blocker**, **Report an issue**, and **signed in-app auto-updater** (ECDSA P-256 + SHA-256).
 
 ## KitBrowser vs. Google Chrome
