@@ -48,7 +48,9 @@ pub fn classify_user_input_with_engine(
 
 pub fn format_custom_search_url(url_template: &str, query: &str) -> String {
     let encoded = encode_query_component(query);
-    url_template.replace("{query}", &encoded)
+    url_template
+        .replace("{query}", &encoded)
+        .replace("%s", &encoded)
 }
 
 pub fn is_safe_local_preview_file_url(url: &str) -> bool {
@@ -592,6 +594,18 @@ mod tests {
         assert_eq!(
             path_to_file_url(std::path::Path::new(r"C:\bin\app.exe")),
             None
+        );
+    }
+
+    #[test]
+    fn test_custom_search_percent_s_and_query_placeholder() {
+        assert_eq!(
+            format_custom_search_url("https://example.com/search?q=%s", "rust lang"),
+            "https://example.com/search?q=rust+lang"
+        );
+        assert_eq!(
+            format_custom_search_url("https://example.com/search?q={query}", "rust lang"),
+            "https://example.com/search?q=rust+lang"
         );
     }
 }

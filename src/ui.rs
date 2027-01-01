@@ -28828,7 +28828,7 @@ impl BrowserApp {
     }
 
     fn filtered_command_palette_items(&self) -> Vec<(&'static str, &'static str, usize)> {
-        let all: [(&'static str, &'static str, usize); 26] = [
+        let all: [(&'static str, &'static str, usize); 27] = [
             ("New Tab", "Ctrl+T", 0),
             ("New Private Window", "", 1),
             ("Open File...", "Ctrl+O", 18),
@@ -28854,7 +28854,8 @@ impl BrowserApp {
                 22,
             ),
             ("Import Passwords (.csv)", "", 23),
-            ("Export Portable Backup", "", 25),
+            ("Export Portable Backup...", "", 25),
+            ("Launch / Switch Profile Folder...", "", 26),
             ("Toggle Bookmarks Bar", "Ctrl+Shift+B", 12),
             ("Toggle Full Screen", "F11", 13),
             ("Developer Tools", "F12", 14),
@@ -28916,25 +28917,44 @@ impl BrowserApp {
                 );
             }
             25 => {
-                if let Some(desktop) = std::env::var_os("USERPROFILE").map(|p| {
-                    std::path::PathBuf::from(p)
-                        .join("Desktop")
-                        .join("KitBrowser-Portable-Backup")
-                }) {
-                    let _ = std::fs::create_dir_all(&desktop);
+                if let Some(base_dir) = pick_folder_dialog(self.hwnd) {
+                    let backup_dir = base_dir.join("KitBrowser-Portable-Backup");
+                    let _ = std::fs::create_dir_all(&backup_dir);
                     for fname in [
                         "kitbw_settings_v1.dat",
                         "kitbw_bookmarks_v1.dat",
                         "kitbw_permissions_v1.dat",
                         "kitbw_passwords_v1.dpapi",
+                        "kitbw_history_v1.dat",
+                        "kitbw_downloads_v1.dat",
+                        "kitbw_session_v1.dat",
+                        "kitbw_shortcuts_v1.dat",
+                        "kitbw_zoom_v1.dat",
                     ] {
                         let src = self._profile_guard.user_data_folder.join(fname);
                         if src.exists() {
-                            let _ = std::fs::copy(&src, desktop.join(fname));
+                            let _ = std::fs::copy(&src, backup_dir.join(fname));
                         }
                     }
                     self.settings_status_message = Some((
-                        format!("Portable backup exported to {}", desktop.display()),
+                        format!("Portable backup exported to {}", backup_dir.display()),
+                        false,
+                    ));
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                }
+            }
+            26 => {
+                if let Some(profile_dir) = pick_folder_dialog(self.hwnd)
+                    && let Ok(exe) = std::env::current_exe()
+                {
+                    let _ = std::process::Command::new(exe)
+                        .arg("--profile-dir")
+                        .arg(&profile_dir)
+                        .spawn();
+                    self.settings_status_message = Some((
+                        format!("Launched profile: {}", profile_dir.display()),
                         false,
                     ));
                     unsafe {

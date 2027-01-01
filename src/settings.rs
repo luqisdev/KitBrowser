@@ -393,8 +393,8 @@ pub fn validate_custom_search_engine(
     if !(lower_tpl.starts_with("https://") || lower_tpl.starts_with("http://")) {
         return Err("URL template must start with https:// or http://.".to_string());
     }
-    if !clean_tpl.contains("{query}") {
-        return Err("URL template must include {query}.".to_string());
+    if !clean_tpl.contains("{query}") && !clean_tpl.contains("%s") {
+        return Err("URL template must include {query} or %s.".to_string());
     }
     if clean_tpl.len() > 512
         || clean_tpl
